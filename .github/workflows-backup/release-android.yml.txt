@@ -1,0 +1,332 @@
+name: Release Android APK
+
+# Builds the Android .apk for a version tag and attaches it to that tag's
+# GitHub Release. Monorepo: the same v* tag also runs the macOS, Windows,
+# and iOS workflows; each workflow only uploads (and clobbers) its own asset
+# names, so one release carries every platform. The .apk name deliberately
+# contains no ".zip", so the desktop auto-updater can never pick it.
+# Install guide: android/docs/INSTALL-ANDROID.md.
+#
+# When this runs:
+#   - push a version tag (v1.7.5, ...): build the .apk and attach it to that
+#     tag's GitHub Release, creating the release first if it does not exist
+#     yet (same pattern as release-ios.yml, so the order does not matter and
+#     the .apk can never be silently skipped the way the desktop workflows
+#     skip a missing release)
+#   - manual run (workflow_dispatch): build the .apk and keep it as a
+#     workflow artifact only — for testing the pipeline without a release
+# Pushes to main deliberately do NOT run this: build-android.yml already
+# builds an installable .apk for every android/ change.
+#
+# Signing: a version-tag run REQUIRES all four ANDROID_KEYSTORE_* /
+# ANDROID_KEY_* repository secrets and FAILS HARD without them. A public
+# release must never be debug-signed: a CI debug key is generated per
+# runner, so the next release would carry a different signature and Android
+# would refuse to update in place (users must export a cookies backup,
+# uninstall, and reinstall). Only a manual workflow_dispatch run (artifact
+# only, never attached to a release) may fall back to debug signing.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+# Needed to create the release and upload the .apk to it.
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Android APK (Release)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Read version from the Android project
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          # Accept Groovy and Kotlin DSL, either quote style, and any
+          # spacing:  versionName "1.7.5" / versionName = "1.7.5" /
+          # versionName='1.7.5' / versionName.set("1.7.5"). Today's lesson
+          # from the iOS workflow: a rigid pattern breaks the first time a
+          # tool rewrites the file. The version must still be a literal in
+          # the app build file; fail loudly if it is not found.
+          python3 - <<'PY'
+          import os, re, sys
+          from pathlib import Path
+
+          candidates = [Path("android/app/build.gradle.kts"),
+                        Path("android/app/build.gradle")]
+          build_file = next((p for p in candidates if p.is_file()), None)
+          if build_file is None:
+              print("::error::No android/app/build.gradle(.kts) found")
+              sys.exit(1)
+          lines = [ln for ln in build_file.read_text(encoding="utf-8").splitlines()
+                   if not ln.lstrip().startswith("//")]
+          text = "\n".join(lines)
+          # \b keeps versionNameSuffix from matching; [^\"'\n]* swallows
+          # "=", "(", ".set(", or plain spaces before the quoted literal.
+          m = re.search(r'''versionName\b[^"'\n]*["']([^"']+)["']''', text)
+          if not m:
+              print(f"::error::Literal versionName not found in {build_file}")
+              sys.exit(1)
+          version = m.group(1).strip()
+          code = re.search(r"versionCode\b[^\d\n]*(\d+)", text)
+          # A tag that disagrees with the app version would ship a
+          # mislabeled .apk (the file name comes from the project, the
+          # release from the tag) — and in this monorepo it would also mean
+          # the platforms are out of step. Fail loudly instead. Bump
+          # android/ versionName (and versionCode) together with the other
+          # platforms before tagging.
+          if os.environ.get("REF_TYPE") == "tag" and os.environ.get("REF_NAME") != f"v{version}":
+              print(f"::error::Tag {os.environ.get('REF_NAME')} does not match "
+                    f"Android versionName {version} (expected tag v{version})")
+              sys.exit(1)
+          print(f"App version: {version} (versionCode "
+                f"{code.group(1) if code else 'unknown'}, from {build_file})")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+          PY
+
+      - name: Detect Gradle wrapper
+        id: gradle
+        run: |
+          # The wrapper in android/ is the source of truth when it exists.
+          # If the project was committed without one, CI installs the
+          # pinned Gradle 8.9 instead of failing — either way the same
+          # build runs. (Committing the wrapper is still preferred: it
+          # pins Gradle for everyone who clones the repo.)
+          if [ -f android/gradlew ] && [ -f android/gradle/wrapper/gradle-wrapper.properties ] && [ -f android/gradle/wrapper/gradle-wrapper.jar ]; then
+            # A zip round-trip can strip the executable bit.
+            chmod +x android/gradlew
+            echo "has_wrapper=true" >> "$GITHUB_OUTPUT"
+            echo "Using the Gradle wrapper in android/"
+          else
+            echo "has_wrapper=false" >> "$GITHUB_OUTPUT"
+            echo "No complete Gradle wrapper in android/; installing Gradle 8.9"
+          fi
+
+      - name: Set up Gradle (project wrapper)
+        if: steps.gradle.outputs.has_wrapper == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Gradle 8.9 (no wrapper in repo)
+        if: steps.gradle.outputs.has_wrapper != 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Prepare release signing (required on version tags)
+        id: signing
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          # A version tag publishes to a public GitHub Release, so it must
+          # be signed with the permanent release keystore: missing secrets
+          # fail the job here, before any build or upload, instead of
+          # silently shipping a debug-signed .apk whose per-runner key
+          # would break in-place updates for every user. The debug-signing
+          # fallback in the app build file is only for manual
+          # workflow_dispatch test builds (artifact only, no release) and
+          # for build-android.yml.
+          MISSING=""
+          PRESENT=0
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              MISSING="$MISSING $name"
+            else
+              PRESENT=$((PRESENT + 1))
+            fi
+          done
+          if [ -n "$MISSING" ]; then
+            if [ "$REF_TYPE" = "tag" ]; then
+              echo "::error::Refusing to build release $REF_NAME without the permanent Android signing keystore. Missing repository secret(s):$MISSING"
+              echo "::error::Set all four secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD) with 'gh secret set', then re-run this workflow. A debug-signed public APK would break in-place updates on the next release."
+              exit 1
+            fi
+            if [ "$PRESENT" -ne 0 ]; then
+              echo "::error::Partial Android signing secrets; missing:$MISSING — set all four or none."
+              exit 1
+            fi
+            echo "mode=debug-fallback" >> "$GITHUB_OUTPUT"
+            echo "Manual run without signing secrets; building a debug-signed test artifact (never attached to a release)."
+            echo "::warning::This test APK is debug-signed with a per-runner key; updating a phone between test builds may need an uninstall first (export a cookies backup before uninstalling)."
+            exit 0
+          fi
+          KEYSTORE="$RUNNER_TEMP/muse-switcher-release.keystore"
+          # Strip whitespace first: macOS 'base64 -i' wraps its output at
+          # 76 columns, and those newlines can end up inside the secret.
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE"
+          chmod 600 "$KEYSTORE"
+          if [ ! -s "$KEYSTORE" ]; then
+            echo "::error::Decoded keystore is empty; check ANDROID_KEYSTORE_BASE64."
+            exit 1
+          fi
+          # Prove the password and alias actually open this keystore now,
+          # with a clear message, instead of failing cryptically in Gradle.
+          if ! keytool -list -keystore "$KEYSTORE" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null 2>&1; then
+            echo "::error::Keystore decoded but keytool cannot open alias '$ANDROID_KEY_ALIAS' with ANDROID_KEYSTORE_PASSWORD; check ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS."
+            exit 1
+          fi
+          # Canonical name plus common aliases, so the app build file only
+          # has to read one of them. The file lives outside the checkout
+          # and dies with the runner.
+          {
+            echo "ANDROID_KEYSTORE_FILE=$KEYSTORE"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE"
+            echo "KEYSTORE_FILE=$KEYSTORE"
+            echo "RELEASE_KEYSTORE_FILE=$KEYSTORE"
+          } >> "$GITHUB_ENV"
+          echo "mode=release-keystore" >> "$GITHUB_OUTPUT"
+          echo "Release keystore decoded from secrets."
+
+      - name: Build release APK
+        working-directory: android
+        env:
+          # Empty only on a manual test run without secrets; the app build
+          # treats blank values (and a missing ANDROID_KEYSTORE_PATH from
+          # the signing step) as "use the debug-signing fallback", never
+          # as a real keystore. ANDROID_KEYSTORE_BASE64 is deliberately NOT
+          # passed to Gradle: the signing step already decoded it to
+          # ANDROID_KEYSTORE_PATH, and the app build file prefers the
+          # base64 env var when present (its decoder rejects the newlines
+          # macOS base64 wraps with).
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          # The Ubuntu runner ships the Android SDK; AGP downloads any
+          # missing platform/build-tools pieces itself once licenses are
+          # accepted, so accept them best-effort first.
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          fi
+          if [ -x ./gradlew ] && [ -f gradle/wrapper/gradle-wrapper.properties ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            ./gradlew assembleRelease --stacktrace
+          else
+            gradle assembleRelease --stacktrace
+          fi
+
+      - name: Package APK and checksum
+        env:
+          VER: ${{ steps.version.outputs.version }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          APK_DIR="android/app/build/outputs/apk/release"
+          # An unsigned .apk cannot be installed on a phone at all. If that
+          # is all Gradle produced, the signing fallback in the app build
+          # file is not wired up — fail here, loudly, not on someone's phone.
+          APK="$(find "$APK_DIR" -maxdepth 1 -name '*.apk' ! -name '*unsigned*' | sort | head -1)"
+          if [ -z "$APK" ]; then
+            echo "::error::No installable (signed) APK in $APK_DIR"
+            ls -la "$APK_DIR" || true
+            find android/app/build/outputs -name '*.apk' || true
+            exit 1
+          fi
+          # One universal .apk on purpose: no ABI splits, no ABI filter
+          # in CI. The same file must install on arm64 phones and on
+          # x86_64 emulators, so more than one APK here is a build
+          # configuration change to review, not something to guess at.
+          COUNT="$(find "$APK_DIR" -maxdepth 1 -name '*.apk' ! -name '*unsigned*' | wc -l)"
+          if [ "$COUNT" -ne 1 ]; then
+            echo "::error::Expected exactly one release APK, found $COUNT (splits/ABIs changed? update this workflow deliberately):"
+            ls -la "$APK_DIR"
+            exit 1
+          fi
+
+          # Prove the signature is real before it goes on a release page,
+          # and (defense in depth behind the signing step) refuse a
+          # debug certificate on a version tag no matter how it got there.
+          APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            CERTS="$("$APKSIGNER" verify --verbose --print-certs "$APK")"
+            printf '%s\n' "$CERTS"
+            if [ "$REF_TYPE" = "tag" ] && printf '%s' "$CERTS" | grep -qi 'CN=Android Debug'; then
+              echo "::error::Release APK is signed with the Android debug certificate; refusing to publish it. Configure the ANDROID_KEYSTORE_* secrets and re-run."
+              exit 1
+            fi
+          else
+            echo "::warning::apksigner not found under $ANDROID_HOME/build-tools; skipping signature verification."
+          fi
+
+          rm -rf dist
+          mkdir -p dist
+          OUT="MuseSwitcher-${VER}.apk"
+          cp "$APK" "dist/$OUT"
+          (cd dist && sha256sum "$OUT" > "$OUT.sha256")
+          echo "Built: dist/$OUT"
+          echo "Size: $(stat -c%s "dist/$OUT") bytes ($(du -h "dist/$OUT" | cut -f1))"
+          echo "Signing: $SIGNING_MODE"
+          echo "SHA256: $(cut -d' ' -f1 "dist/$OUT.sha256")"
+          ls -la dist
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MuseSwitcher-${{ steps.version.outputs.version }}-apk
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Attach APK to GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ steps.version.outputs.version }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          # Create the release if the tag was pushed on its own; if it was
+          # made first (e.g. gh release create), this just attaches files.
+          # Either order works, and the .apk can never be silently skipped.
+          # The iOS workflow does the same on the same tag, so creation can
+          # race: if "create" loses that race, the release exists a moment
+          # later — re-check instead of failing the job.
+          for attempt in 1 2 3 4 5; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              break
+            fi
+            gh release create "$TAG" \
+              --title "Muse Switcher $TAG" \
+              --notes "One release for every platform: macOS, Windows, iOS (.ipa) and Android (.apk) assets are attached by their own workflows as they finish. Android install guide: https://github.com/${REPO}/blob/main/android/docs/INSTALL-ANDROID.md" \
+              || true
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              break
+            fi
+            if [ "$attempt" = "5" ]; then
+              echo "::error::Release $TAG still does not exist after $attempt attempts"
+              exit 1
+            fi
+            sleep 10
+          done
+          # Only this workflow's own two files, named explicitly: --clobber
+          # must never be able to touch another platform's assets.
+          gh release upload "$TAG" \
+            "dist/MuseSwitcher-${VER}.apk" \
+            "dist/MuseSwitcher-${VER}.apk.sha256" \
+            --clobber
+          echo "Uploaded Android APK to GitHub Release $TAG"

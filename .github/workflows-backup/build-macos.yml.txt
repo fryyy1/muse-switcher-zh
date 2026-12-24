@@ -1,0 +1,90 @@
+name: Build macOS Client
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    # macos-14 was retired by GitHub on 2026-11-02; macos-15 is the
+    # closest replacement (Xcode 16.4 default; swiftc still targets macOS 14.0).
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck and tests
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Build macOS app
+        run: npm run build:app
+
+      - name: Build branded DMG
+        # No continue-on-error: a failed DMG used to stay green and the
+        # release silently shipped without the x86_64 dmg.
+        run: bash scripts/build-dmg.sh
+
+      - name: Package .app zip and checksums
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          ARCH=$(uname -m)
+          mkdir -p dist-release
+          ditto -c -k --keepParent "dist/Muse Switcher.app" "dist-release/Muse-Switcher-${VER}-macOS-${ARCH}.zip"
+          test -f "dist/release-${VER}/Muse-Switcher-${VER}-macOS-${ARCH}.dmg"
+          cp "dist/release-${VER}/Muse-Switcher-${VER}-macOS-${ARCH}.dmg" dist-release/
+          cd dist-release
+          # The updater verifies the zip against this per-file checksum
+          # before installing; SHA256SUMS is regenerated complete at
+          # release closing, never uploaded partial from here.
+          shasum -a 256 "Muse-Switcher-${VER}-macOS-${ARCH}.zip" > "Muse-Switcher-${VER}-macOS-${ARCH}.zip.sha256"
+          ls -la
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-switcher-macos
+          path: dist-release/*
+          if-no-files-found: error
+
+      - name: Upload to GitHub Release (if release exists)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=""
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "No release tag; skipping release upload."
+            exit 0
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG does not exist yet; skipping release upload (download from workflow artifacts instead)."
+            exit 0
+          fi
+          VER=$(node -p "require('./package.json').version")
+          ARCH=$(uname -m)
+          gh release upload "$TAG" \
+            "dist-release/Muse-Switcher-${VER}-macOS-${ARCH}.dmg" \
+            "dist-release/Muse-Switcher-${VER}-macOS-${ARCH}.zip" \
+            "dist-release/Muse-Switcher-${VER}-macOS-${ARCH}.zip.sha256" \
+            --clobber
+          echo "Uploaded macOS artifacts to GitHub Release $TAG"

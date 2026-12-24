@@ -1,0 +1,239 @@
+name: Build Android App
+
+# Builds an installable .apk on every change to android/, so the app can be
+# tested on a real phone from the workflow artifact before any release.
+# Releasing is release-android.yml (version tags only); this workflow never
+# touches a GitHub Release.
+#
+# Signing: if the ANDROID_KEYSTORE_* repository secrets exist, the release
+# build uses them; if they do not (including pull requests from forks, which
+# never see secrets), the app falls back to debug signing and the .apk still
+# installs directly. No secret is ever required for this workflow to pass.
+# Note that a CI debug key is generated per runner, so debug-signed builds
+# from different runs can have different signatures — Android may then ask
+# for an uninstall before installing the next one. See
+# android/docs/INSTALL-ANDROID.md.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-android.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android:
+    name: Build Android APK (installable)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Read version from the Android project
+        id: version
+        run: |
+          # Accept Groovy and Kotlin DSL, either quote style, and any
+          # spacing:  versionName "1.7.5" / versionName = "1.7.5" /
+          # versionName='1.7.5' / versionName.set("1.7.5"). The version
+          # must be a literal in the app build file; fail loudly if it is
+          # not found instead of shipping a mislabeled .apk.
+          python3 - <<'PY'
+          import os, re, sys
+          from pathlib import Path
+
+          candidates = [Path("android/app/build.gradle.kts"),
+                        Path("android/app/build.gradle")]
+          build_file = next((p for p in candidates if p.is_file()), None)
+          if build_file is None:
+              print("::error::No android/app/build.gradle(.kts) found")
+              sys.exit(1)
+          lines = [ln for ln in build_file.read_text(encoding="utf-8").splitlines()
+                   if not ln.lstrip().startswith("//")]
+          text = "\n".join(lines)
+          # \b keeps versionNameSuffix from matching; [^\"'\n]* swallows
+          # "=", "(", ".set(", or plain spaces before the quoted literal.
+          m = re.search(r'''versionName\b[^"'\n]*["']([^"']+)["']''', text)
+          if not m:
+              print(f"::error::Literal versionName not found in {build_file}")
+              sys.exit(1)
+          version = m.group(1).strip()
+          code = re.search(r"versionCode\b[^\d\n]*(\d+)", text)
+          print(f"App version: {version} (versionCode "
+                f"{code.group(1) if code else 'unknown'}, from {build_file})")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+          PY
+
+      - name: Detect Gradle wrapper
+        id: gradle
+        run: |
+          # The wrapper in android/ is the source of truth when it exists.
+          # If the project was committed without one, CI installs the
+          # pinned Gradle 8.9 instead of failing — either way the same
+          # build runs. (Committing the wrapper is still preferred: it
+          # pins Gradle for everyone who clones the repo.)
+          if [ -f android/gradlew ] && [ -f android/gradle/wrapper/gradle-wrapper.properties ] && [ -f android/gradle/wrapper/gradle-wrapper.jar ]; then
+            # A zip round-trip can strip the executable bit.
+            chmod +x android/gradlew
+            echo "has_wrapper=true" >> "$GITHUB_OUTPUT"
+            echo "Using the Gradle wrapper in android/"
+          else
+            echo "has_wrapper=false" >> "$GITHUB_OUTPUT"
+            echo "No complete Gradle wrapper in android/; installing Gradle 8.9"
+          fi
+
+      - name: Set up Gradle (project wrapper)
+        if: steps.gradle.outputs.has_wrapper == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Gradle 8.9 (no wrapper in repo)
+        if: steps.gradle.outputs.has_wrapper != 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Prepare release signing (optional)
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          # No keystore secret is a normal state, not an error: the app
+          # build falls back to debug signing so the .apk installs as-is.
+          # A *partial* set of secrets is a configuration mistake, and
+          # failing here with a clear message beats a cryptic Gradle error.
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "mode=debug-fallback" >> "$GITHUB_OUTPUT"
+            echo "No ANDROID_KEYSTORE_BASE64 secret; building with the app's debug-signing fallback."
+            echo "::warning::Debug-signed CI builds can have a different signature on every run; updating on a phone may need an uninstall first (export a cookies backup before uninstalling)."
+            exit 0
+          fi
+          for name in ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is set but $name is missing; set all four signing secrets or none."
+              exit 1
+            fi
+          done
+          KEYSTORE="$RUNNER_TEMP/muse-switcher-release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+          chmod 600 "$KEYSTORE"
+          if [ ! -s "$KEYSTORE" ]; then
+            echo "::error::Decoded keystore is empty; check ANDROID_KEYSTORE_BASE64."
+            exit 1
+          fi
+          # Canonical name plus common aliases, so the app build file only
+          # has to read one of them. The file lives outside the checkout
+          # and dies with the runner.
+          {
+            echo "ANDROID_KEYSTORE_FILE=$KEYSTORE"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE"
+            echo "KEYSTORE_FILE=$KEYSTORE"
+            echo "RELEASE_KEYSTORE_FILE=$KEYSTORE"
+          } >> "$GITHUB_ENV"
+          echo "mode=release-keystore" >> "$GITHUB_OUTPUT"
+          echo "Release keystore decoded from secrets."
+
+      - name: Build release APK
+        working-directory: android
+        env:
+          # Empty when the secrets do not exist; the app build must treat
+          # blank values (and a missing ANDROID_KEYSTORE_FILE) as "use the
+          # debug-signing fallback", never as a real keystore.
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          # The Ubuntu runner ships the Android SDK; AGP downloads any
+          # missing platform/build-tools pieces itself once licenses are
+          # accepted, so accept them best-effort first.
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          fi
+          if [ -x ./gradlew ] && [ -f gradle/wrapper/gradle-wrapper.properties ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            ./gradlew assembleRelease --stacktrace
+          else
+            gradle assembleRelease --stacktrace
+          fi
+
+      - name: Package APK and checksum
+        env:
+          VER: ${{ steps.version.outputs.version }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          APK_DIR="android/app/build/outputs/apk/release"
+          # An unsigned .apk cannot be installed on a phone at all. If that
+          # is all Gradle produced, the signing fallback in the app build
+          # file is not wired up — fail here, loudly, not on someone's phone.
+          APK="$(find "$APK_DIR" -maxdepth 1 -name '*.apk' ! -name '*unsigned*' | sort | head -1)"
+          if [ -z "$APK" ]; then
+            echo "::error::No installable (signed) APK in $APK_DIR"
+            ls -la "$APK_DIR" || true
+            find android/app/build/outputs -name '*.apk' || true
+            exit 1
+          fi
+          # One universal .apk on purpose: no ABI splits, no ABI filter
+          # in CI. The same file must install on arm64 phones and on
+          # x86_64 emulators, so more than one APK here is a build
+          # configuration change to review, not something to guess at.
+          COUNT="$(find "$APK_DIR" -maxdepth 1 -name '*.apk' ! -name '*unsigned*' | wc -l)"
+          if [ "$COUNT" -ne 1 ]; then
+            echo "::error::Expected exactly one release APK, found $COUNT (splits/ABIs changed? update this workflow deliberately):"
+            ls -la "$APK_DIR"
+            exit 1
+          fi
+
+          # Prove the signature is real before anyone downloads this.
+          APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "$APK"
+          else
+            echo "::warning::apksigner not found under $ANDROID_HOME/build-tools; skipping signature verification."
+          fi
+
+          rm -rf dist-android
+          mkdir -p dist-android
+          OUT="MuseSwitcher-${VER}.apk"
+          cp "$APK" "dist-android/$OUT"
+          (cd dist-android && sha256sum "$OUT" > "$OUT.sha256")
+          echo "Built: dist-android/$OUT"
+          echo "Size: $(stat -c%s "dist-android/$OUT") bytes ($(du -h "dist-android/$OUT" | cut -f1))"
+          echo "Signing: $SIGNING_MODE"
+          echo "SHA256: $(cut -d' ' -f1 "dist-android/$OUT.sha256")"
+          ls -la dist-android
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-switcher-android
+          path: dist-android/*
+          if-no-files-found: error

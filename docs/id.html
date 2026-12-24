@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="google-site-verification" content="a18g4CIbBMvACPnMSNbiMg5_VfHyQmsDq9dES4-oIf8" />
+  <title>Muse Switcher — Klien Multi-Akun Native macOS &amp; Windows untuk Meta Muse (muse.ai)</title>
+  <meta name="description" content="Muse Switcher adalah klien native ultra-ringan macOS 14+ (~3,4 MB) &amp; Windows 10/11 (~4 MB) untuk Meta Muse (muse.ai) dengan isolasi multi-akun level OS, pindah akun instan, proxy per akun, serah terima kuota, dan pendamping mobile Muse Relay bawaan dengan sinkronisasi riwayat chat asli, relay 4G/5G E2EE AES-256-GCM &amp; diagnostik mandiri 1 klik." />
+  <meta name="keywords" content="Muse Switcher, muse-switcher, Meta Muse, muse.ai, Muse Relay, pendamping mobile, klien multi-akun macOS, klien Muse Windows, proxy Muse, pelacak kuota Muse, grup chat Muse, SKILL.md, relay Cloudflare Worker E2EE" />
+  <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large" />
+  <link rel="canonical" href="https://fallahibagaskara.github.io/muse-switcher/id.html" />
+  <link rel="alternate" hreflang="en" href="https://fallahibagaskara.github.io/muse-switcher/" />
+  <link rel="alternate" hreflang="zh-Hans" href="https://fallahibagaskara.github.io/muse-switcher/zh.html" />
+  <link rel="alternate" hreflang="id" href="https://fallahibagaskara.github.io/muse-switcher/id.html" />
+  <link rel="alternate" hreflang="x-default" href="https://fallahibagaskara.github.io/muse-switcher/" />
+  <link rel="stylesheet" href="style.css?v=20261209" />
+  <link rel="icon" type="image/png" href="favicon.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Muse Switcher — Klien Multi-Akun Native macOS &amp; Windows untuk Meta Muse" />
+  <meta property="og:description" content="Klien native ultra-ringan (~3 MB) macOS &amp; Windows untuk Meta Muse (muse.ai): kontainer multi-akun terisolasi, proxy per akun, serah terima kuota, grup chat, SKILL.md &amp; sinkronisasi WebDAV terenkripsi." />
+  <meta property="og:url" content="https://fallahibagaskara.github.io/muse-switcher/id.html" />
+  <meta property="og:image" content="https://fallahibagaskara.github.io/muse-switcher/assets/showcase-en.png" />
+  <meta property="og:site_name" content="Muse Switcher" />
+
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Muse Switcher — Klien Multi-Akun Native macOS &amp; Windows untuk Meta Muse" />
+  <meta name="twitter:description" content="Klien native ultra-ringan macOS &amp; Windows untuk Meta Muse (muse.ai) dengan isolasi kontainer level OS, pindah akun instan, serah terima kuota &amp; grup chat." />
+  <meta name="twitter:image" content="https://fallahibagaskara.github.io/muse-switcher/assets/showcase-en.png" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "Muse Switcher",
+        "alternateName": ["muse-switcher", "Muse Switcher Bahasa Indonesia"],
+        "description": "Klien desktop native ultra-ringan macOS 14+ (~3 MB) dan Windows 10/11 (~3,8 MB) untuk Meta Muse (muse.ai) dengan isolasi multi-akun level OS, proxy HTTP/SOCKS5 per akun, sinkronisasi kuota langsung, serah terima percakapan antar-akun, orkestrasi grup chat multi-akun, SKILL.md & plugin, dan sinkronisasi WebDAV terenkripsi AES-256-GCM.",
+        "applicationCategory": "UtilitiesApplication",
+        "operatingSystem": "macOS 14.0+ (Apple Silicon), Windows 10/11 (x64)",
+        "softwareVersion": "1.8.7",
+        "fileSize": "3.4MB",
+        "url": "https://fallahibagaskara.github.io/muse-switcher/id.html",
+        "downloadUrl": "https://github.com/fallahibagaskara/muse-switcher/releases/latest",
+        "codeRepository": "https://github.com/fallahibagaskara/muse-switcher",
+        "license": "https://opensource.org/licenses/MIT",
+        "inLanguage": ["en", "zh-Hans", "id"],
+        "author": { "@type": "Person", "name": "lucaisgrowing", "url": "https://github.com/lucaisgrowing" },
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Bagaimana cara menjalankan beberapa akun Meta Muse (muse.ai) di macOS tanpa keluar akun?",
+            "acceptedAnswer": { "@type": "Answer", "text": "Muse Switcher memberi setiap akun Meta Muse WKWebsiteDataStore macOS tersendiri berbasis UUID, mengisolasi cookie, localStorage, dan IndexedDB di level OS sehingga kamu tetap masuk di beberapa akun dan bisa berpindah dengan Command+1–9." }
+          },
+          {
+            "@type": "Question",
+            "name": "Seberapa besar Muse Switcher dan apakah memakai Electron?",
+            "acceptedAnswer": { "@type": "Answer", "text": "Tidak memakai Electron atau Chromium bawaan. Muse Switcher dibangun secara native dengan Swift 6, AppKit, dan WebKit sistem, sehingga bundle .app macOS yang ditandatangani hanya sekitar 2,7 MB." }
+          },
+          {
+            "@type": "Question",
+            "name": "Bisakah setiap akun Muse memakai proxy HTTP atau SOCKS5 dan zona waktunya sendiri?",
+            "acceptedAnswer": { "@type": "Answer", "text": "Bisa. Setiap akun mengikat proxy HTTP CONNECT atau SOCKS5-nya sendiri lewat WKWebsiteDataStore.proxyConfigurations di macOS 14+ dengan pengujian latensi bawaan, plus zona waktu IANA kustom opsional." }
+          },
+          {
+            "@type": "Question",
+            "name": "Bagaimana serah terima percakapan antar-akun bekerja saat kuota akun Muse habis?",
+            "acceptedAnswer": { "@type": "Answer", "text": "Klik Lanjutkan di toolbar atas untuk mengambil giliran percakapan terakhir dari chat Muse saat ini, otomatis berpindah ke akun terautentikasi dengan sisa kuota dasar atau top-up terbanyak, dan mengisi kolom pesan dengan konteks serah terima." }
+          },
+          {
+            "@type": "Question",
+            "name": "Apakah cookie Muse dan cadangan cloud saya terenkripsi secara lokal?",
+            "acceptedAnswer": { "@type": "Answer", "text": "Ya. Ekspor .musebackup lokal dan file sinkronisasi WebDAV terenkripsi ujung-ke-ujung secara lokal memakai PBKDF2-SHA256 dan AES-256-GCM lewat Apple CryptoKit sebelum meninggalkan Mac kamu." }
+          },
+          {
+            "@type": "Question",
+            "name": "Apakah Muse Relay menyinkronkan riwayat chat asli ke ponsel saya dan aman lewat 4G/5G?",
+            "acceptedAnswer": { "@type": "Answer", "text": "Ya. Pindai kode QR offline untuk menyinkronkan riwayat chat muse.ai asli dan kuota langsung dari semua akun desktop dengan pengalih bottom-sheet gaya native iOS. Koneksi langsung lewat LAN/Tailscale atau jarak jauh lewat 4G/5G melalui relay Cloudflare Worker gratis milikmu sendiri dengan enkripsi ujung-ke-ujung AES-256-GCM, lengkap dengan pemeriksaan mandiri 3 langkah dan pemecah masalah deployment bawaan." }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <a class="brand" href="https://fallahibagaskara.github.io/muse-switcher/id.html">
+        <svg width="28" height="28" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <rect x="16" y="8" width="40" height="40" rx="10" transform="rotate(6 36 28)" fill="#1d7bff"/>
+          <rect x="8" y="13" width="44" height="44" rx="11" fill="#fffefc" stroke="#cbd5e1" stroke-width="1.5"/>
+          <path d="M16 37 C18.5 32.5,21 27.5,22.5 27.5 C24 27.5,20.5 41.5,21.5 43.5 C23 40.5,28.5 29.5,30.5 29.5 C32 29.5,29 42,30 43.5 C31.5 40.5,36 32,37.5 32 C39 32,36 41.5,37 43 C38 44,41 40.5,43 37.5" stroke="#0058d6" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>Muse Switcher</span>
+      </a>
+      <nav class="nav-links" aria-label="Utama">
+        <a href="#relay">Relay Mobile</a>
+        <a href="#features">Fitur</a>
+        <a href="#compare">Bandingkan</a>
+        <a href="#faq">FAQ</a>
+        <a href="https://github.com/fallahibagaskara/muse-switcher" target="_blank" rel="noopener">GitHub</a>
+        <a class="lang-pill" href="index.html">English</a>
+        <a class="lang-pill" href="zh.html">简体中文</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <div class="hero-badge">
+        <span class="dot-live"></span>
+        <span><strong>v1.8.7</strong> · macOS (~3,4 MB) &amp; Windows (~4 MB) · Multi-Akun Desktop + Relay Mobile E2EE</span>
+      </div>
+      <h1>Jalankan Banyak <span class="grad-text">Meta Muse</span> di Desktop<br/>Kendalikan Semua Akun dari Ponselmu.</h1>
+      <p class="lead">
+        Berhenti ribet dengan profil browser dan konflik cookie. Beri setiap akun <strong>muse.ai</strong> isolasi level OS, proxy per akun, serah terima kuota langsung — plus <strong>Muse Relay</strong> bawaan untuk menyinkronkan riwayat chat asli dan chat dengan aman lewat LAN atau 4G/5G dari kantongmu.
+      </p>
+      <p class="lead" style="font-size:15px">
+        <strong>Baru di v1.8.7:</strong> group chat commander dispatch, template, multi-round, stop, quote-reply, gambar, Mermaid dan share PNG panjang teredaksi di macOS, Windows, iOS dan Android; perbaikan false-logout; hourly usage, scheduled tasks dan popup OAuth tetap di dalam app; plus pengerasan keamanan upstream (cherry-pick dengan kredit).</p>
+      <div class="cta-row">
+        <a class="btn primary" href="https://github.com/fallahibagaskara/muse-switcher/releases/latest" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          Unduh untuk macOS (.dmg)
+        </a>
+        <a class="btn primary" href="https://github.com/fallahibagaskara/muse-switcher/releases/latest" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          Unduh untuk Windows (.exe)
+        </a>
+        <a class="btn" href="#relay">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/></svg>
+          Jelajahi Relay Mobile
+        </a>
+      </div>
+      <p class="install-note">
+        Tips pertama kali di Windows: build open-source saat ini belum ditandatangani. Jika Windows SmartScreen muncul, klik <strong>"Info selengkapnya" → "Tetap jalankan"</strong> untuk menginstal.
+      </p>
+      <div class="stat-strip">
+        <span><strong>~3,4 MB</strong> Tanpa Electron</span>
+        <span><strong>macOS &amp; Windows</strong> Native</span>
+        <span><strong>Muse Relay</strong> Riwayat &amp; Chat Mobile</span>
+        <span><strong>AES-256-GCM</strong> Terenkripsi Ujung-ke-Ujung</span>
+        <span><strong>MIT</strong> Open Source</span>
+      </div>
+
+      <!-- macOS Desktop + iPhone Mobile Relay Composite Hero Showcase -->
+      <div class="showcase-wrap">
+        <div class="hero-composite" id="hero-composite" data-preview-theme="light" style="position:relative">
+          <div class="showcase-theme-switch" role="group" aria-label="Ganti tema pratinjau terang atau gelap">
+            <button type="button" class="showcase-theme-btn active" data-set-showcase-theme="light" aria-pressed="true">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+              <span>Terang</span>
+            </button>
+            <button type="button" class="showcase-theme-btn" data-set-showcase-theme="dark" aria-pressed="false">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+              <span>Gelap</span>
+            </button>
+          </div>
+          <img
+            class="hero-composite-img light-layer"
+            src="assets/showcase-en.png"
+            alt="UI Terang Muse Switcher — workstation multi-akun macOS dipasangkan dengan sinkronisasi mobile E2EE Muse Relay di iPhone"
+            width="2400"
+            height="1530"
+            decoding="async"
+          />
+          <img
+            class="hero-composite-img dark-layer"
+            src="assets/showcase-en-dark.png"
+            alt="UI Gelap Muse Switcher — workstation multi-akun macOS dipasangkan dengan sinkronisasi mobile E2EE Muse Relay di iPhone"
+            width="2400"
+            height="1530"
+            decoding="async"
+            style="position:absolute;inset:0;opacity:0;pointer-events:none"
+          />
+        </div>
+        <div class="showcase-caption">Workstation multi-akun desktop terisolasi &amp; pelacakan kuota langsung · Dipasangkan dengan Muse Relay iPhone lewat sinkronisasi E2EE AES-256-GCM (ganti Terang / Gelap di kanan atas)</div>
+      </div>
+    </section>
+
+    <section id="relay" class="relay-section">
+      <div class="sec-head">
+        <div class="sec-kicker">Fitur Unggulan · Muse Relay</div>
+        <h2>Bawa Semua Akun Muse Desktop di Kantongmu</h2>
+        <p class="sec-sub">Tidak perlu lagi keluar-masuk akun di Safari mobile. Pindai kode QR offline dalam 3 detik dan tambahkan ke Layar Utama untuk chat tersinkron layar penuh, kuota langsung, dan pindah akun dengan satu ibu jari.</p>
+      </div>
+      <div class="relay-showcase">
+        <div>
+          <div class="relay-points">
+            <div class="relay-point">
+              <div class="relay-pt-ico">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              </div>
+              <div>
+                <h3>Sinkronisasi Riwayat Chat Asli &amp; Pengalih Sheet Native iOS</h3>
+                <p>Pilih akun mana pun untuk menarik riwayat percakapan <code>muse.ai</code> langsungnya (termasuk gambar &amp; giliran sebelumnya) dari desktop. Ketuk avatar kolom pesan atau header untuk membuka bottom sheet native selebar layar berisi bar kuota langsung, pindah akun instan, dan serah terima antar-akun.</p>
+              </div>
+            </div>
+            <div class="relay-point">
+              <div class="relay-pt-ico">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              </div>
+              <div>
+                <h3>Terenkripsi Ujung-ke-Ujung AES-256-GCM, Tanpa Penyimpanan Server</h3>
+                <p>Setiap desktop membuat ID ruangan acak dan kunci 256-bit-nya sendiri secara lokal. Pesan terenkripsi sebelum meninggalkan perangkatmu — relay hanya melihat ciphertext buram, tidak menyimpan chat atau cookie sama sekali, dan kamu bisa mencabut ponsel yang terpasang dengan rotasi kunci 1 klik. Peluncuran dari Layar Utama tetap terpasang otomatis.</p>
+              </div>
+            </div>
+            <div class="relay-point">
+              <div class="relay-pt-ico">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+              </div>
+              <div>
+                <h3>Pemeriksaan Mandiri 3 Langkah &amp; Pemecah Masalah Deployment Bawaan</h3>
+                <p>Menyimpan URL relay otomatis memverifikasi format, HTTP <code>/health</code>, dan handshake WebSocket terenkripsi sungguhan dengan latensi milidetik langsung. Kena error terminal saat deployment? Tempel log-nya langsung ke pemecah masalah desktop untuk menemukan penyebabnya dan menyalin perintah perbaikan yang tepat.</p>
+              </div>
+            </div>
+            <div class="relay-point">
+              <div class="relay-pt-ico">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+              </div>
+              <div>
+                <h3>Grup Chat Multi-Akun &amp; Persetujuan Tool Jarak Jauh</h3>
+                <p>Arahkan grup chat multi-akun saat bepergian dan setujui prompt eksekusi tool Muse yang menunggu dari jarak jauh dengan satu ketukan sementara desktop-mu mengerjakan tugas beratnya.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="relay-mode-strip">
+            <div class="relay-mode-card">
+              <strong>Di Rumah / Kantor · LAN Langsung</strong>
+              <span>Pemasangan langsung tanpa konfigurasi lewat Wi-Fi lokal atau Tailscale via kode QR offline dengan latensi sangat rendah.</span>
+            </div>
+            <div class="relay-mode-card alt">
+              <strong>Saat Bepergian · Relay E2EE 4G/5G Gratis</strong>
+              <span>Deploy 1 menit dari <code>relay-worker/</code> ke Cloudflare Worker milikmu sendiri (100 ribu permintaan gratis/hari).</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="phone-col">
+          <div class="phone-frame" aria-label="Pratinjau interaktif mobile Muse Relay">
+            <div class="phone-screen">
+              <div class="phone-status">
+                <span>9:41</span>
+                <div class="phone-island"></div>
+                <span class="phone-e2ee"><i></i>E2EE · 38ms</span>
+              </div>
+              <div class="phone-head">
+                <button type="button" class="phone-acc-btn" id="phone-open-sheet-head" title="Ganti akun Muse">
+                  <div class="phone-av" id="phone-head-av" style="background:linear-gradient(135deg,#0058d6,#2589ff)">1</div>
+                  <div class="phone-acc-meta">
+                    <div class="phone-acc-name"><span id="phone-head-name">Muse 1</span><span style="font-size:10px;opacity:.6">⌄</span></div>
+                    <div class="phone-acc-sub" id="phone-head-sub">Gratis 42% · Online</div>
+                  </div>
+                </button>
+                <span class="phone-head-pill">↪ Lanjutkan</span>
+                <span class="phone-head-pill">+</span>
+              </div>
+              <div class="phone-chat">
+                <div class="phone-history-pill">↑ Riwayat chat desktop tersinkron</div>
+                <div class="phone-bubble user" id="phone-q">Ringkas memo riset dari Mac saya jadi 3 item tindakan yang bisa saya baca di ponsel.</div>
+                <div class="phone-bubble bot">
+                  <div class="phone-sync-tag" id="phone-bot-tag">● Muse 1 · Sinkron Langsung</div>
+                  <div id="phone-a">Tersinkron &amp; siap: 1) Tarik riwayat chat asli ke mobile; 2) Aktifkan relay E2EE 4G/5G; 3) Verifikasi latensi dengan pemeriksaan mandiri 3 langkah bawaan.</div>
+                </div>
+                <div class="phone-bubble user" id="phone-q2">Akun mana yang sisa kuotanya paling banyak sekarang?</div>
+                <div class="phone-bubble bot">
+                  <div id="phone-a2"><strong>Muse 3</strong> baru 18%. Ketuk avatar kiri bawah untuk berpindah dengan satu tangan, atau ketuk ↪ Lanjutkan untuk menyerahkan konteks otomatis.</div>
+                </div>
+              </div>
+              <div class="phone-composer">
+                <button type="button" class="phone-av-trigger" id="phone-open-sheet-btn" style="background:linear-gradient(135deg,#0058d6,#2589ff)" title="Ganti akun">
+                  <span id="phone-btn-label">1</span>
+                  <span class="phone-av-count">3</span>
+                </button>
+                <div class="phone-input-pill">
+                  <span>✦</span>
+                  <span id="phone-placeholder">Pesan untuk Muse 1…</span>
+                </div>
+                <div class="phone-send">↑</div>
+              </div>
+
+              <!-- Native iOS Bottom Sheet -->
+              <div class="phone-sheet-backdrop" id="phone-sheet-backdrop">
+                <div class="phone-sheet" role="dialog" aria-label="Ganti akun Muse">
+                  <div class="phone-grabber"></div>
+                  <div class="phone-sheet-title">
+                    <span>Ganti Akun Muse (3)</span>
+                    <button type="button" class="phone-sheet-close" id="phone-sheet-close">×</button>
+                  </div>
+                  <div class="phone-sheet-list">
+                    <button type="button" class="phone-sheet-item active" data-pmock="muse1">
+                      <div class="phone-av" style="background:linear-gradient(135deg,#0058d6,#2589ff)">1</div>
+                      <div style="flex:1;min-width:0">
+                        <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:720"><span>Muse 1</span><span style="color:var(--primary)">42%</span></div>
+                        <div class="phone-sheet-bar"><i style="width:42%"></i></div>
+                      </div>
+                    </button>
+                    <button type="button" class="phone-sheet-item" data-pmock="muse2">
+                      <div class="phone-av" style="background:linear-gradient(135deg,#059669,#10b981)">2</div>
+                      <div style="flex:1;min-width:0">
+                        <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:720"><span>Muse 2</span><span style="color:var(--danger)">Dasar penuh · Ekstra 8%</span></div>
+                        <div class="phone-sheet-bar"><i class="danger" style="width:100%"></i></div>
+                      </div>
+                    </button>
+                    <button type="button" class="phone-sheet-item" data-pmock="muse3">
+                      <div class="phone-av" style="background:linear-gradient(135deg,#4f46e5,#6366f1)">3</div>
+                      <div style="flex:1;min-width:0">
+                        <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:720"><span>Muse 3 · Terbaik</span><span style="color:var(--ok)">18%</span></div>
+                        <div class="phone-sheet-bar"><i style="width:18%"></i></div>
+                      </div>
+                    </button>
+                  </div>
+                  <div class="phone-sheet-foot">
+                    <span>⚡ Terbaik</span>
+                    <span>💬 Grup</span>
+                    <span>⚙️ Tautkan</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="phone-caption">Ketuk avatar kiri bawah atau "Muse 1 ⌄" di atas untuk mencoba pengalih bottom-sheet native</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="sec-head">
+        <div class="sec-kicker">Fitur</div>
+        <h2>Dibuat untuk Pengguna Berat Meta Muse</h2>
+        <p class="sec-sub">Setiap detail dirancang untuk isolasi multi-akun, kesinambungan kuota, dan alur kerja native macOS yang cepat.</p>
+      </div>
+      <div class="bento">
+        <article class="bento-card wide">
+          <div class="bento-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg></div>
+          <h3>Kontainer Level OS &amp; Pindah Instan Cerdas</h3>
+          <p>Setiap akun berjalan di <code>WKWebsiteDataStore</code> berbasis UUID-nya sendiri tanpa cookie yang saling bocor. Batas pemanasan IP sama yang bisa diatur (bawaan 2) plus proxy HTTP/SOCKS5 per akun menyeimbangkan pindah instan <code>⌘1–9</code> dengan risiko rendah.</p>
+          <div class="bento-chips">
+            <span class="bento-chip">Cookie Terisolasi</span>
+            <span class="bento-chip">Proxy &amp; Zona Waktu Per Akun</span>
+            <span class="bento-chip">Tag &amp; Penyematan</span>
+          </div>
+        </article>
+        <article class="bento-card wide">
+          <div class="bento-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></div>
+          <h3>Sinkronisasi Kuota Langsung &amp; Lanjutkan Antar-Akun</h3>
+          <p>Melacak pemakaian paket dasar, tanggal reset, dan saldo top-up otomatis. Lompat ke akunmu yang paling segar dalam satu klik, atau tekan <strong>Lanjutkan</strong> untuk mengambil konteks percakapan terakhir dan melanjutkannya mulus di akun berikutnya.</p>
+          <div class="bento-chips">
+            <span class="bento-chip">Kuota Dasar + Ekstra</span>
+            <span class="bento-chip">Akun Terbaik 1 Klik</span>
+            <span class="bento-chip">Serah Terima Konteks</span>
+          </div>
+        </article>
+        <article class="bento-card">
+          <div class="bento-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg></div>
+          <h3>Navigasi Cepat, Spaces &amp; Bar Prompt</h3>
+          <p>Kembali, Maju, Beranda, <strong>Muse Spaces</strong> langsung, dan Salin Tautan di bar atas, dipasangkan dengan kapsul Prompt Cepat 1 klik yang bisa disesuaikan.</p>
+        </article>
+        <article class="bento-card">
+          <div class="bento-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></div>
+          <h3>Notifikasi Tugas Native macOS</h3>
+          <p>Dapatkan notifikasi macOS instan saat Muse di latar belakang menyelesaikan riset panjang atau menunggu persetujuan tool — klik untuk langsung lompat ke akun itu.</p>
+        </article>
+        <article class="bento-card">
+          <div class="bento-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></div>
+          <h3>Grup Chat + SKILL.md &amp; Sinkronisasi</h3>
+          <p>Orkestrasikan beberapa akun Muse dengan API OpenAI, Claude Code &amp; Codex CLI; kelola file <code>SKILL.md</code>, plugin, dan cadangan WebDAV AES-256-GCM.</p>
+        </article>
+      </div>
+    </section>
+
+    <section>
+      <div class="geo-box">
+        <div>
+          <div class="sec-kicker" style="margin-bottom:4px">Arsitektur</div>
+          <h3>Kenapa Muse Switcher hanya 3–4 MB?</h3>
+          <p>Alih-alih membawa runtime Electron/Chromium 250 MB, Muse Switcher dibangun secara native di macOS (Swift 6 + AppKit + WebKit) dan Windows (Rust + Tauri v2 + Edge WebView2), dengan relay mobile QR bawaan dan pembaruan otomatis GitHub Releases.</p>
+        </div>
+        <div class="geo-facts">
+          <div class="geo-fact"><strong>3.4 / 4 MB</strong><span>Penginstal macOS / Windows</span></div>
+          <div class="geo-fact"><strong>0 Electron</strong><span>Tanpa Chromium bawaan</span></div>
+          <div class="geo-fact"><strong>AES-256</strong><span>E2EE Cadangan &amp; Relay Mobile</span></div>
+          <div class="geo-fact"><strong>MIT</strong><span>100% open source</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="compare">
+      <div class="sec-head">
+        <div class="sec-kicker">Perbandingan</div>
+        <h2>Lebih ringan dari profil browser. Lebih dalam dari wrapper.</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Kemampuan</th>
+              <th>Muse Switcher (v1.8.7)</th>
+              <th>Profil Browser</th>
+              <th>Wrapper Electron</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>Ukuran Penginstal</td><td class="yes">3,4 MB macOS / 4 MB Windows</td><td>500+ MB</td><td>180–350 MB</td></tr>
+            <tr><td>Proxy &amp; Zona Waktu Per Akun</td><td class="yes">HTTP / SOCKS5 bawaan</td><td>Butuh ekstensi</td><td>Biasanya hanya global</td></tr>
+            <tr><td>Kuota Langsung &amp; Lanjutkan Antar-Akun</td><td class="yes">Otomatis + serah terima 1 klik</td><td>Cek manual</td><td>Tidak didukung</td></tr>
+            <tr><td>Pendamping Mobile (Muse Relay)</td><td class="yes">Riwayat Tersinkron + Pengalih Sheet + Diagnostik E2EE</td><td>Tidak didukung</td><td>Tidak didukung</td></tr>
+            <tr><td>Grup Chat Multi-Akun &amp; SKILL.md</td><td class="yes">Orkestrasi native</td><td>Tidak didukung</td><td>Tidak didukung</td></tr>
+            <tr><td>Sinkronisasi Cloud WebDAV Terenkripsi</td><td class="yes">AES-256-GCM lintas platform</td><td>Terkunci cloud vendor</td><td>Jarang didukung</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="faq">
+      <div class="sec-head">
+        <div class="sec-kicker">FAQ</div>
+        <h2>Pertanyaan yang Sering Diajukan</h2>
+      </div>
+      <div class="faq-list">
+        <details open>
+          <summary>Bagaimana cara menjalankan beberapa akun Meta Muse (muse.ai) di macOS tanpa keluar akun?</summary>
+          <p>Muse Switcher membuat <code>WKWebsiteDataStore</code> tersendiri berbasis UUID untuk setiap akun. Cookie, localStorage, dan IndexedDB tetap terisolasi sepenuhnya sehingga kamu tetap masuk di semua akun Muse dan bisa berpindah lewat <code>⌘1–9</code>.</p>
+        </details>
+        <details>
+          <summary>Bisakah setiap akun Muse memakai proxy HTTP atau SOCKS5 dan zona waktunya sendiri?</summary>
+          <p>Bisa. Setiap akun mendukung proxy HTTP CONNECT atau SOCKS5-nya sendiri lewat <code>WKWebsiteDataStore.proxyConfigurations</code> di macOS 14+ (dengan pengujian latensi bawaan) serta penggantian zona waktu kustom.</p>
+        </details>
+        <details>
+          <summary>Bagaimana serah terima percakapan antar-akun bekerja saat satu akun mencapai kuotanya?</summary>
+          <p>Klik <strong>Lanjutkan</strong> di toolbar akun. Muse Switcher mengambil konteks percakapan terakhir dari chat aktif, berpindah ke akun terautentikasi dengan sisa kuota dasar atau top-up terbanyak, dan mengisi kolom pesan (sambil menyimpan salinannya di clipboard kamu).</p>
+        </details>
+        <details>
+          <summary>Apakah cookie Muse dan cadangan cloud saya terenkripsi secara lokal, dan kompatibel lintas platform?</summary>
+          <p>Ya. File <code>.musebackup</code> dan payload sinkronisasi WebDAV sama-sama terenkripsi ujung-ke-ujung secara lokal memakai PBKDF2-SHA256 dan AES-256-GCM. Frasa sandi kamu tidak pernah meninggalkan perangkat, dan cadangan 100% kompatibel antara macOS dan Windows.</p>
+        </details>
+        <details>
+          <summary>Apakah Relay Mobile bersifat privat? Bagaimana jika deployment relay mandiri saya kena error?</summary>
+          <p>Sepenuhnya privat. Tidak ada relay publik bersama yang tertanam di aplikasi. Mode LAN tetap ketat di dalam jaringan Wi-Fi / Tailscale lokalmu. Untuk akses jarak jauh 4G/5G, kamu men-deploy Cloudflare Worker gratis milikmu sendiri dari <code>relay-worker/</code>, dan setiap desktop membuat ID ruangan acak dan kunci <code>AES-256-GCM</code> 256-bit-nya sendiri. Aplikasi desktop juga menyertakan pemeriksaan mandiri relay langsung 3 langkah (format → <code>/health</code> → handshake WSS terenkripsi) dan pemecah masalah tempel-untuk-diagnosis yang mengenali error deployment umum dan memberi perintah perbaikan yang bisa disalin 1 klik.</p>
+        </details>
+        <details>
+          <summary>Bagaimana jika Windows SmartScreen memperingatkan saya saat menginstal .exe?</summary>
+          <p>Muse Switcher gratis dan open-source dan belum memakai sertifikat penandatanganan kode EV komersial berbayar. Setiap penginstal Windows dibangun secara transparan lewat GitHub Actions dengan checksum SHA-256 yang diterbitkan. Jika SmartScreen muncul, klik <strong>"Info selengkapnya" → "Tetap jalankan"</strong> untuk menyelesaikan instalasi.</p>
+        </details>
+      </div>
+    </section>
+
+    <section>
+      <div class="bottom-cta">
+        <h2>Siap untuk alur kerja Meta Muse yang lebih cepat di macOS &amp; Windows?</h2>
+        <p>Penginstal native gratis dan open-source dengan pembaruan otomatis satu klik bawaan.</p>
+        <div class="cta-row" style="margin-bottom:0">
+          <a class="btn primary" href="https://github.com/fallahibagaskara/muse-switcher/releases/latest" target="_blank" rel="noopener">Unduh macOS v1.8.7 (.dmg)</a>
+          <a class="btn primary" href="https://github.com/fallahibagaskara/muse-switcher/releases/latest" target="_blank" rel="noopener">Unduh Windows v1.8.7 (.exe)</a>
+          <a class="btn" href="https://github.com/fallahibagaskara/muse-switcher" target="_blank" rel="noopener">Beri Star di GitHub</a>
+        </div>
+        <p class="install-note">Tips Windows: Jika SmartScreen muncul saat pertama kali dibuka, klik "Info selengkapnya" → "Tetap jalankan".</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap foot-inner">
+      <span>Muse Switcher · Lisensi MIT · Klien open-source independen untuk Meta Muse (muse.ai)</span>
+      <span>
+        <a href="https://github.com/fallahibagaskara/muse-switcher" target="_blank" rel="noopener">GitHub</a> ·
+        <a href="https://github.com/fallahibagaskara/muse-switcher/releases" target="_blank" rel="noopener">Rilis</a> ·
+        <a href="llms.txt">llms.txt</a> ·
+        <a href="index.html">English</a> ·
+        <a href="zh.html">简体中文</a>
+      </span>
+    </div>
+  </footer>
+
+  <script>
+    const MOCK = {
+      muse1: {
+        title: "Muse 1",
+        bot: "Muse 1 · WKWebsiteDataStore Terisolasi",
+        best: "⚡ Kuota Terbaik",
+        q: "Bandingkan 3 proposal arsitektur dalam tabel ringkas dan urutkan prioritas peluncurannya.",
+        a: "Selesai! Muse 1 masih punya sisa kuota dasar 58%. Jika mencapai batas di tengah tugas, klik ↪ Lanjutkan untuk membawa konteks terakhir langsung ke Muse 3."
+      },
+      muse2: {
+        title: "Muse 2",
+        bot: "Muse 2 · Kontainer Hangat (pindah <50ms)",
+        best: "⚡ Kuota Rendah · Pindah ke Terbaik",
+        q: "Lanjutkan menganalisis keunggulan performa native macOS dibanding wrapper Electron.",
+        a: "Kuota dasar Muse 2 mencapai 100% (saldo ekstra terpakai 8%). Klik Pindah ke Terbaik atau ↪ Lanjutkan di atas untuk melanjutkannya mulus di Muse 3."
+      },
+      muse3: {
+        title: "Muse 3",
+        bot: "Muse 3 · Proxy SOCKS5 Khusus Aktif",
+        best: "⚡ Kuota Terbaik",
+        q: "Saring 5 poin penting dari makalah ini dengan kutipan sumber yang tepat.",
+        a: "Selesai lewat kontainer proxy terisolasi Muse 3 (sisa kuota dasar 82%). Proses latar belakang memberitahumu secara native lewat Notification Center macOS."
+      }
+    };
+    document.querySelectorAll(".mock-card").forEach((el) => {
+      el.addEventListener("click", () => {
+        document.querySelectorAll(".mock-card").forEach((c) => c.classList.remove("active"));
+        el.classList.add("active");
+        const d = MOCK[el.dataset.mock];
+        if (!d) return;
+        document.getElementById("mock-stage-title").textContent = d.title;
+        document.getElementById("mock-bot-label").textContent = d.bot;
+        document.getElementById("mock-best-btn").textContent = d.best;
+        document.getElementById("mock-q").textContent = d.q;
+        document.getElementById("mock-a").textContent = d.a;
+      });
+    });
+
+    const PHONE_MOCK = {
+      muse1: {
+        num: "1",
+        bg: "linear-gradient(135deg,#0058d6,#2589ff)",
+        name: "Muse 1",
+        sub: "Gratis 42% · Online",
+        tag: "● Muse 1 · Sinkron Langsung",
+        q: "Ringkas memo riset dari Mac saya jadi 3 item tindakan yang bisa saya baca di ponsel.",
+        a: "Tersinkron & siap: 1) Tarik riwayat chat asli ke mobile; 2) Aktifkan relay E2EE 4G/5G; 3) Verifikasi latensi dengan pemeriksaan mandiri 3 langkah bawaan.",
+        q2: "Akun mana yang sisa kuotanya paling banyak sekarang?",
+        a2: "<strong>Muse 3</strong> baru 18%. Ketuk avatar kiri bawah untuk berpindah dengan satu tangan, atau ketuk ↪ Lanjutkan untuk menyerahkan konteks otomatis."
+      },
+      muse2: {
+        num: "2",
+        bg: "linear-gradient(135deg,#059669,#10b981)",
+        name: "Muse 2",
+        sub: "Dasar penuh · Ekstra 8%",
+        tag: "● Muse 2 · Sinkron Langsung",
+        q: "Tunjukkan ringkasan cepat tabel perbandingan latar belakang itu.",
+        a: "Ditarik langsung dari Muse 2 di desktop: klien native ~3,4 MB dengan kontainer terisolasi plus relay mobile E2EE penuh.",
+        q2: "Apakah Muse 2 mencapai batas dasarnya?",
+        a2: "Ya — kuota dasar di 100% (ekstra terpakai 8%). Ketuk ↪ Lanjutkan di bar atas untuk membawa konteks mulus ke Muse 3."
+      },
+      muse3: {
+        num: "3",
+        bg: "linear-gradient(135deg,#4f46e5,#6366f1)",
+        name: "Muse 3",
+        sub: "Gratis 18% · Proxy Khusus",
+        tag: "● Muse 3 · Kuota Terbaik",
+        q: "Melanjutkan dari Muse 2, susun sorotan rilis ringkas untuk pengguna kami.",
+        a: "Konteksnya tersambung bersih — menyoroti sinkronisasi riwayat chat langsung, pindah bottom-sheet native iOS, dan pemecah masalah relay bawaan.",
+        q2: "Super cepat lewat 5G di kereta bawah tanah!",
+        a2: "Semua lalu lintas mengalir lewat Cloudflare Worker milikmu sendiri terenkripsi AES-256-GCM — tidak ada teks biasa yang pernah menyentuh relay."
+      }
+    };
+    const sheetBackdrop = document.getElementById("phone-sheet-backdrop");
+    const openPhoneSheet = () => sheetBackdrop && sheetBackdrop.classList.add("open");
+    const closePhoneSheet = () => sheetBackdrop && sheetBackdrop.classList.remove("open");
+    document.getElementById("phone-open-sheet-head")?.addEventListener("click", openPhoneSheet);
+    document.getElementById("phone-open-sheet-btn")?.addEventListener("click", openPhoneSheet);
+    document.getElementById("phone-sheet-close")?.addEventListener("click", closePhoneSheet);
+    sheetBackdrop?.addEventListener("click", (e) => { if (e.target === sheetBackdrop) closePhoneSheet(); });
+    document.querySelectorAll(".phone-sheet-item").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const d = PHONE_MOCK[btn.dataset.pmock];
+        if (!d) return;
+        document.querySelectorAll(".phone-sheet-item").forEach((i) => i.classList.remove("active"));
+        btn.classList.add("active");
+        const headAv = document.getElementById("phone-head-av");
+        const trigBtn = document.getElementById("phone-open-sheet-btn");
+        if (headAv) { headAv.textContent = d.num; headAv.style.background = d.bg; }
+        if (trigBtn) { trigBtn.style.background = d.bg; }
+        document.getElementById("phone-btn-label").textContent = d.num;
+        document.getElementById("phone-head-name").textContent = d.name;
+        document.getElementById("phone-head-sub").textContent = d.sub;
+        document.getElementById("phone-bot-tag").textContent = d.tag;
+        document.getElementById("phone-q").textContent = d.q;
+        document.getElementById("phone-a").textContent = d.a;
+        document.getElementById("phone-q2").textContent = d.q2;
+        document.getElementById("phone-a2").innerHTML = d.a2;
+        document.getElementById("phone-placeholder").textContent = `Pesan untuk ${d.name}…`;
+        closePhoneSheet();
+      });
+    });
+
+    const heroComposite = document.getElementById("hero-composite");
+    const darkImgLayer = heroComposite ? heroComposite.querySelector(".dark-layer") : null;
+    const showcaseBtns = document.querySelectorAll("[data-set-showcase-theme]");
+    const applyShowcaseTheme = (mode) => {
+      if (!heroComposite) return;
+      const t = mode === "dark" ? "dark" : "light";
+      heroComposite.setAttribute("data-preview-theme", t);
+      if (darkImgLayer) darkImgLayer.style.opacity = t === "dark" ? "1" : "0";
+      showcaseBtns.forEach((b) => {
+        const isOn = b.getAttribute("data-set-showcase-theme") === t;
+        b.classList.toggle("active", isOn);
+        b.setAttribute("aria-pressed", isOn ? "true" : "false");
+      });
+    };
+    if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+      applyShowcaseTheme("dark");
+    }
+    showcaseBtns.forEach((b) => {
+      b.addEventListener("click", () => applyShowcaseTheme(b.getAttribute("data-set-showcase-theme")));
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,1130 @@
+package com.fallahibagaskara.museswitcher
+
+import android.webkit.WebView
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.util.UUID
+import kotlin.coroutines.coroutineContext
+
+/**
+ * Group-chat engine, ported from iOS GroupChatEngine.swift (itself the
+ * desktop engine): one batch at a time, at most 3 turns in flight with the
+ * rest visibly Queued, per-account lock, 800 ms start stagger, @Muse
+ * auto-routing with sticky account / cooldown / one failover, Parallel /
+ * Review / A2A, draft protection, no blind resend, logged-out accounts
+ * reported per turn, partial replies kept on timeout/cancel.
+ *
+ * Android differences, deliberate: running WebViews stay attached behind
+ * the thread UI at real size (a detached or GONE WebView gets throttled),
+ * and a dead renderer fails only its own turn (WebViewManager handles
+ * onRenderProcessGone; the poll then goes silent and times the turn out
+ * cleanly). WebViews this batch created cold are discarded while a queue
+ * still needs the memory, exactly as on iOS.
+ */
+class GroupEngine(
+    private val store: AppStore,
+    private val webViews: WebViewManager,
+    private val scope: CoroutineScope,
+    private val onUpdate: () -> Unit
+) {
+    companion object {
+        const val MAX_CONCURRENT = 3
+        private const val POLL_DEADLINE_MS = 300_000L
+        private const val COOLDOWN_MS = 120_000L
+        private const val STICKY_MAX_USED = 85
+    }
+
+    var isRunning = false; private set
+    var runningGroupId: String? = null; private set
+    /** WebViews the UI must keep attached, at real size, while listed. */
+    val mountedWebViews = mutableListOf<WebView>()
+    val progressByMessage = mutableMapOf<String, String>()
+    var onMountChanged: (() -> Unit)? = null
+
+    private var batchId: String? = null
+    private var batchGroupId: String? = null
+    private var batchJob: Job? = null
+    private val batchMessageIds = mutableSetOf<String>()
+    private val sentMessageIds = mutableSetOf<String>()
+    private val sentAccountIds = mutableSetOf<String>()
+    private val webViewsByAccount = mutableMapOf<String, WebView>()
+    private val pageJobs = mutableMapOf<String, Pair<WebView, String>>()
+    private val activeAccountIds = mutableSetOf<String>()
+    private var nextStartAllowed = 0L
+    private var batchAttachments: List<GroupChatAttachment> = emptyList()
+
+    private val stickyByGroup = mutableMapOf<String, String>()
+    private val cooldownUntil = mutableMapOf<String, Long>()
+    private val lastAssignedAt = mutableMapOf<String, Long>()
+    private val knowledgeSynced = mutableMapOf<String, String>()
+
+    private data class Member(val account: MuseAccount, val role: String?)
+    private data class JobSpec(val accountId: String, val messageId: String, val autoRouted: Boolean)
+    private data class Success(val accountId: String, val name: String, val reply: String)
+    private sealed class Outcome {
+        data class Ok(val success: Success) : Outcome()
+        object Failed : Outcome()
+        object Cancelled : Outcome()
+    }
+
+    // ---- Public API ----
+
+    /** Returns null when the round started, else an English refusal. */
+    fun send(
+        groupId: String, text: String, chipTargetIds: List<String>, autoClaude: Boolean,
+        discussionRounds: Int = 1, quote: GroupChatMessage? = null,
+        attachments: List<GroupChatAttachment> = emptyList()
+    ): String? {
+        if (isRunning) return "Another group chat round is still running. Wait for it to finish, or cancel it first."
+        if (text.trim().isEmpty()) return "The message is empty."
+        val group = store.group(groupId) ?: return "This group no longer exists."
+        val eligible = eligibleMembers(group)
+        if (eligible.isEmpty()) return "This group has no members whose accounts still exist."
+
+        val parsed = GroupLogic.parseMentions(text, eligible.map { it.account.id to it.account.name })
+        val dispatch = mutableListOf<Pair<Member, Boolean>>()
+        if (parsed.mentionAll) {
+            eligible.forEach { dispatch.add(it to false) }
+        } else {
+            val explicitIds = if (parsed.memberIds.isNotEmpty()) parsed.memberIds else chipTargetIds
+            for (id in explicitIds) {
+                eligible.firstOrNull { it.account.id == id }?.let { hit ->
+                    if (dispatch.none { it.first.account.id == id }) dispatch.add(hit to false)
+                }
+            }
+            val wantsAuto = autoClaude || "muse" in parsed.channels
+            if (wantsAuto && dispatch.isEmpty()) {
+                val picked = pickAutoAccount(groupId, eligible, emptySet())
+                    ?: return "All Muse accounts in this group have exhausted their quota, based on the last quota reading, so @Muse has nobody to route to."
+                dispatch.add(picked to true)
+            }
+            if (dispatch.isEmpty()) eligible.forEach { dispatch.add(it to false) }
+        }
+
+        val cappedAttachments = attachments.take(4).filter {
+            it.dataUrl.startsWith("data:image/") && it.dataUrl.length <= 900_000
+        }
+        batchAttachments = cappedAttachments
+        val quoteSnippet = quote?.content?.take(600)
+        val effectiveText = if (quote != null && !quoteSnippet.isNullOrEmpty()) {
+            "[Replying to ${quote.senderName}]\n> " +
+                quoteSnippet.replace("\n", "\n> ") + "\n\n" + text
+        } else text
+        val rounds = discussionRounds.coerceIn(1, 3)
+        val now = System.currentTimeMillis()
+        group.messages.add(GroupChatMessage(
+            isUser = true, senderName = "Me", content = text, date = now,
+            status = GroupChatStatus.DONE,
+            targets = dispatch.map { it.first.account.id }.toMutableList(),
+            quoteMessageId = quote?.id, quoteSenderName = quote?.senderName,
+            quoteSnippet = quoteSnippet,
+            attachments = cappedAttachments.toMutableList()
+        ))
+        val jobs = mutableListOf<JobSpec>()
+        val total = dispatch.size
+        val isCommander = group.workflowMode == GroupWorkflowMode.COMMANDER && total >= 2
+        val initialDispatch = if (isCommander) dispatch.take(1) else dispatch
+        initialDispatch.forEachIndexed { index, item ->
+            var stage: String? = null
+            if (isCommander) {
+                stage = "Commander dispatch"
+            } else if (group.workflowMode == GroupWorkflowMode.REVIEW && total >= 2) {
+                stage = when {
+                    index == 0 -> "Initial draft"
+                    index == total - 1 && total >= 3 -> "Final synthesis"
+                    else -> "Cross review"
+                }
+            }
+            val m = GroupChatMessage(
+                accountId = item.first.account.id,
+                senderName = item.first.account.name,
+                colorHex = item.first.account.colorHex,
+                date = now + index + 1,
+                status = GroupChatStatus.QUEUED,
+                stageLabel = stage, hopDepth = 0, autoRouted = item.second
+            )
+            group.messages.add(m)
+            jobs.add(JobSpec(item.first.account.id, m.id, item.second))
+        }
+        store.saveGroups()
+        val mode = group.workflowMode
+        val dispatchSnapshot = dispatch.toList()
+        launch(groupId, jobs.map { it.messageId }.toSet()) { id ->
+            var firstRound: List<Pair<String, String>> = emptyList()
+            when {
+                isCommander -> firstRound =
+                    runCommander(id, groupId, dispatchSnapshot, jobs[0], effectiveText)
+                mode == GroupWorkflowMode.REVIEW && jobs.size >= 2 ->
+                    firstRound = runReview(id, groupId, jobs, effectiveText)
+                mode == GroupWorkflowMode.A2A_RELAY -> {
+                    val visited = jobs.map { it.accountId }.toSet()
+                    runConcurrently(jobs) { job -> runA2a(id, groupId, job, effectiveText, 0, visited) }
+                }
+                else -> firstRound = runParallelCollecting(id, groupId, jobs, effectiveText)
+            }
+            if (rounds > 1 && mode != GroupWorkflowMode.A2A_RELAY &&
+                firstRound.isNotEmpty() && alive(id)
+            ) {
+                runDiscussionRounds(id, groupId, dispatchSnapshot, effectiveText, rounds, firstRound)
+            }
+        }
+        return null
+    }
+
+    fun retry(groupId: String, messageId: String): String? {
+        if (isRunning) return "Another group chat round is still running. Wait for it to finish, or cancel it first."
+        val group = store.group(groupId) ?: return "That message no longer exists."
+        val index = group.messages.indexOfFirst { it.id == messageId }
+        if (index < 0) return "That message no longer exists."
+        val message = group.messages[index]
+        if (message.isUser || message.status !in listOf(
+                GroupChatStatus.FAILED, GroupChatStatus.NEEDS_LOGIN, GroupChatStatus.TIMED_OUT)
+        ) return "Only a failed reply can be retried."
+        val account = store.account(message.accountId)
+            ?: return "That account no longer exists, so the reply cannot be retried."
+        val question = group.messages.subList(0, index).lastOrNull { it.isUser }?.content
+        if (question.isNullOrBlank()) return "The original question could not be found."
+        message.status = GroupChatStatus.QUEUED
+        message.content = ""; message.error = null
+        message.senderName = account.name; message.colorHex = account.colorHex
+        store.saveGroups()
+        val job = JobSpec(account.id, messageId, message.autoRouted)
+        launch(groupId, setOf(messageId)) { id -> runJob(id, groupId, job, question, null, null) }
+        return null
+    }
+
+    fun cancel() {
+        val groupId = batchGroupId ?: return
+        batchId = null // invalidate first: stragglers write nowhere
+        batchJob?.cancel()
+        val owned = batchMessageIds.toSet()
+        val sent = sentMessageIds.toSet()
+        store.group(groupId)?.let { group ->
+            for (m in group.messages) {
+                if (m.id in owned && !m.status.isTerminal) {
+                    val wasSending = m.status == GroupChatStatus.SENDING
+                    m.status = GroupChatStatus.STOPPED
+                    m.error = when {
+                        m.id in sent -> "Stopped. The page Stop button was clicked where available; a reply may still land in that chat."
+                        wasSending -> "Cancelled while sending, so the prompt may or may not have been delivered. Open the account to check the chat."
+                        else -> "Cancelled before this prompt was sent."
+                    }
+                }
+            }
+            store.saveGroups()
+        }
+        for (accountId in sentAccountIds) {
+            webViewsByAccount[accountId]?.evaluateJavascript(webViews.scripts.groupStop(), null)
+        }
+        cleanupPageJobs()
+        teardown(groupId)
+    }
+
+    fun invalidateKnowledge(groupId: String) {
+        knowledgeSynced.keys.removeAll { it.startsWith("$groupId|") }
+    }
+
+    // ---- Batch lifecycle ----
+
+    private fun launch(groupId: String, messageIds: Set<String>, work: suspend (String) -> Unit) {
+        val id = newId()
+        batchId = id; batchGroupId = groupId
+        batchMessageIds.clear(); batchMessageIds.addAll(messageIds)
+        sentMessageIds.clear(); sentAccountIds.clear(); webViewsByAccount.clear()
+        pageJobs.clear(); activeAccountIds.clear(); mountedWebViews.clear()
+        progressByMessage.clear(); nextStartAllowed = 0L
+        isRunning = true; runningGroupId = groupId
+        onUpdate()
+        batchJob = scope.launch {
+            try { work(id) } catch (e: Exception) { /* cancellation lands here */ }
+            if (batchId == id) { batchId = null; teardown(groupId) }
+        }
+    }
+
+    private fun teardown(groupId: String) {
+        for (accountId in sentAccountIds) {
+            val view = webViewsByAccount[accountId] ?: continue
+            // Only when the app-wide route is still this account's:
+            // fetching quota through another member's proxy would
+            // leak this account's traffic onto the wrong exit IP.
+            if (store.account(accountId) != null && webViews.existing(accountId) === view &&
+                webViews.proxyRouteReady(accountId)
+            ) {
+                webViews.quota.refresh(accountId, view, force = true)
+            }
+        }
+        batchJob = null; batchGroupId = null
+        batchMessageIds.clear(); sentMessageIds.clear(); sentAccountIds.clear()
+        webViewsByAccount.clear(); pageJobs.clear(); activeAccountIds.clear()
+        mountedWebViews.clear(); progressByMessage.clear()
+        isRunning = false; runningGroupId = null
+        onMountChanged?.invoke(); onUpdate()
+    }
+
+    private fun cleanupPageJobs() {
+        for ((view, jobId) in pageJobs.values) {
+            try {
+                view.evaluateJavascript(
+                    "(() => { try { const j = window.__museGroupJobs && window.__museGroupJobs['$jobId']; " +
+                        "if (j && j.observer) j.observer.disconnect(); " +
+                        "if (window.__museGroupJobs) delete window.__museGroupJobs['$jobId']; } catch (_) {} })();",
+                    null
+                )
+            } catch (e: Exception) { }
+        }
+    }
+
+    private suspend fun runConcurrently(jobs: List<JobSpec>, work: suspend (JobSpec) -> Unit) =
+        coroutineScope { jobs.map { async { work(it) } }.awaitAll() }
+
+    private fun isCurrent(id: String) = batchId == id
+
+    private suspend fun alive(id: String) = isCurrent(id) && coroutineContext.isActive
+
+    /**
+     * Permit = a free wave slot AND the account free AND the proxy
+     * route compatible. Android's ProxyController is process-wide
+     * (see WebViewManager), so turns running at the same time must
+     * share one effective route: same proxy, or all direct. A turn
+     * whose account's proxy differs from every active turn's waits
+     * (visibly Queued) until the wave drains, then the route is
+     * switched for it alone — serialised, never leaked through
+     * another account's proxy. Polling on the main dispatcher keeps
+     * this single-threaded and race-free; 150 ms is far below any
+     * turn's timescale.
+     */
+    private suspend fun acquirePermit(id: String, accountId: String): Boolean {
+        while (true) {
+            if (!alive(id)) return false
+            val account = store.account(accountId)
+            val myKey = account?.let { webViews.effectiveProxyKey(it) } ?: "direct"
+            val routeCompatible = activeAccountIds.all { activeId ->
+                val active = store.account(activeId)
+                (active?.let { webViews.effectiveProxyKey(it) } ?: "direct") == myKey
+            }
+            if (activeAccountIds.size < MAX_CONCURRENT &&
+                accountId !in activeAccountIds && routeCompatible
+            ) {
+                activeAccountIds.add(accountId); return true
+            }
+            delay(150)
+        }
+    }
+
+    private suspend fun waitForStartSlot(id: String): Boolean {
+        val now = System.currentTimeMillis()
+        val startAt = maxOf(now, nextStartAllowed)
+        nextStartAllowed = startAt + 800
+        if (startAt > now) delay(startAt - now)
+        return alive(id)
+    }
+
+    // ---- Modes ----
+
+    private suspend fun runReview(id: String, groupId: String, jobs: List<JobSpec>, rawText: String): List<Pair<String, String>> {
+        val draft = when (val o = runJob(id, groupId, jobs[0], rawText, GroupLogic.reviewDraftInstruction(), null)) {
+            is Outcome.Ok -> o.success
+            Outcome.Cancelled -> return emptyList()
+            Outcome.Failed -> {
+                for (rest in jobs.drop(1)) updateMessage(id, groupId, rest.messageId, true) {
+                    it.status = GroupChatStatus.FAILED; it.error = "Draft failed, review skipped"
+                }
+                return emptyList()
+            }
+        }
+        val hasSynthesis = jobs.size >= 3
+        val critiqueJobs = if (hasSynthesis) jobs.subList(1, jobs.size - 1) else jobs.drop(1)
+        val instruction = GroupLogic.reviewCritiqueInstruction(draft.name, draft.reply)
+        val critiques = mutableListOf<Pair<String, String>>()
+        for (job in critiqueJobs) {
+            if (!alive(id)) return listOf(draft.name to draft.reply)
+            (runJob(id, groupId, job, rawText, instruction, null) as? Outcome.Ok)?.let {
+                critiques.add(it.success.name to it.success.reply)
+            }
+        }
+        val results = mutableListOf(draft.name to draft.reply)
+        results.addAll(critiques)
+        if (hasSynthesis && alive(id)) {
+            (runJob(id, groupId, jobs.last(), rawText,
+                GroupLogic.reviewSynthesisInstruction(draft.name, draft.reply, critiques), null)
+                as? Outcome.Ok)?.let { results.add(it.success.name to it.success.reply) }
+        }
+        return results
+    }
+
+    private suspend fun runCommander(
+        id: String, groupId: String, dispatch: List<Pair<Member, Boolean>>,
+        commanderJob: JobSpec, rawText: String
+    ): List<Pair<String, String>> {
+        val commander = dispatch[0].first
+        val workers = dispatch.drop(1)
+        val peers = workers.map { it.first.account.name to (it.first.role ?: "") }
+        val plan = (runJob(id, groupId, commanderJob, rawText,
+            GroupLogic.commanderDispatchInstruction(commander.account.name, peers), null)
+            as? Outcome.Ok)?.success ?: return emptyList()
+        if (!alive(id)) return listOf(plan.name to plan.reply)
+        val workerJobs = mutableListOf<JobSpec>()
+        for (item in workers) {
+            val m = GroupChatMessage(
+                accountId = item.first.account.id, senderName = item.first.account.name,
+                colorHex = item.first.account.colorHex, status = GroupChatStatus.QUEUED,
+                stageLabel = "Commander task", hopDepth = 0, autoRouted = item.second)
+            batchMessageIds.add(m.id)
+            store.group(groupId)?.messages?.add(m)
+            workerJobs.add(JobSpec(item.first.account.id, m.id, item.second))
+        }
+        store.saveGroups(); onUpdate()
+        val outcomes = coroutineScope {
+            workerJobs.map { job -> async {
+                val worker = workers.firstOrNull { it.first.account.id == job.accountId }?.first
+                runJob(id, groupId, job, rawText,
+                    GroupLogic.commanderExecuteInstruction(
+                        commander.account.name, plan.reply,
+                        worker?.account?.name ?: "", worker?.role ?: ""), null)
+            } }.awaitAll()
+        }
+        val results = mutableListOf(plan.name to plan.reply)
+        for (outcome in outcomes) {
+            (outcome as? Outcome.Ok)?.let { results.add(it.success.name to it.success.reply) }
+        }
+        if (!alive(id)) return results
+        val synthesis = GroupChatMessage(
+            accountId = commander.account.id, senderName = commander.account.name,
+            colorHex = commander.account.colorHex, status = GroupChatStatus.QUEUED,
+            stageLabel = "Commander synthesis", hopDepth = 0)
+        batchMessageIds.add(synthesis.id)
+        store.group(groupId)?.messages?.add(synthesis); store.saveGroups(); onUpdate()
+        (runJob(id, groupId, JobSpec(commander.account.id, synthesis.id, false), rawText,
+            GroupLogic.commanderSynthesizeInstruction(
+                commander.account.name, plan.reply, results.drop(1)), null,
+            attachImages = false) as? Outcome.Ok)?.let {
+            results.add(it.success.name to it.success.reply)
+        }
+        return results
+    }
+
+    private suspend fun runParallelCollecting(
+        id: String, groupId: String, jobs: List<JobSpec>, rawText: String
+    ): List<Pair<String, String>> {
+        val outcomes = coroutineScope {
+            jobs.map { job -> async { runJob(id, groupId, job, rawText, null, null) } }.awaitAll()
+        }
+        return outcomes.mapNotNull { (it as? Outcome.Ok)?.let { o -> o.success.name to o.success.reply } }
+    }
+
+    private suspend fun runDiscussionRounds(
+        id: String, groupId: String, dispatch: List<Pair<Member, Boolean>>,
+        rawText: String, totalRounds: Int, previous: List<Pair<String, String>>
+    ) {
+        var prev = previous
+        for (round in 2..totalRounds) {
+            if (!alive(id) || prev.isEmpty()) return
+            val jobs = mutableListOf<JobSpec>()
+            for (item in dispatch) {
+                val m = GroupChatMessage(
+                    accountId = item.first.account.id, senderName = item.first.account.name,
+                    colorHex = item.first.account.colorHex, status = GroupChatStatus.QUEUED,
+                    stageLabel = "Round $round/$totalRounds", hopDepth = 0,
+                    autoRouted = item.second)
+                batchMessageIds.add(m.id)
+                store.group(groupId)?.messages?.add(m)
+                jobs.add(JobSpec(item.first.account.id, m.id, item.second))
+            }
+            store.saveGroups(); onUpdate()
+            val prevSnapshot = prev
+            val outcomes = coroutineScope {
+                jobs.map { job -> async {
+                    val name = dispatch.firstOrNull {
+                        it.first.account.id == job.accountId
+                    }?.first?.account?.name ?: ""
+                    runJob(id, groupId, job, rawText,
+                        GroupLogic.discussionRoundInstruction(round, totalRounds, name, prevSnapshot),
+                        null, attachImages = false)
+                } }.awaitAll()
+            }
+            prev = outcomes.mapNotNull {
+                (it as? Outcome.Ok)?.let { o -> o.success.name to o.success.reply }
+            }
+        }
+    }
+
+    private suspend fun runA2a(
+        id: String, groupId: String, job: JobSpec, rawText: String,
+        hopDepth: Int, visitedIn: Set<String>
+    ) {
+        val success = (runJob(id, groupId, job, rawText, null, hopDepth) as? Outcome.Ok)?.success ?: return
+        if (!alive(id)) return
+        val group = store.group(groupId) ?: return
+        if (hopDepth >= group.maxRelayHops) return
+        val eligible = eligibleMembers(group)
+        val parsed = GroupLogic.parseMentions(success.reply, eligible.map { it.account.id to it.account.name })
+        val visited = visitedIn + success.accountId
+        val nextIds = parsed.memberIds.filter { it !in visited }.take(2)
+        for (nextId in nextIds) {
+            if (!alive(id)) return
+            val member = eligible.firstOrNull { it.account.id == nextId } ?: continue
+            val m = GroupChatMessage(
+                accountId = nextId, senderName = member.account.name,
+                colorHex = member.account.colorHex, status = GroupChatStatus.QUEUED,
+                stageLabel = "A2A Handoff #${hopDepth + 1}", hopDepth = hopDepth + 1
+            )
+            batchMessageIds.add(m.id)
+            store.group(groupId)?.messages?.add(m); store.saveGroups(); onUpdate()
+            val handoff = "Previous member \"${success.name}\" is handing off to you:\n---\n" +
+                success.reply.take(3200) + "\n---\nOriginal question: $rawText"
+            runA2a(id, groupId, JobSpec(nextId, m.id, false), handoff, hopDepth + 1, visited + nextId)
+        }
+    }
+
+    /** One job with desktop failover: auto-routed jobs get exactly one retry elsewhere. */
+    private suspend fun runJob(
+        id: String, groupId: String, job: JobSpec, rawText: String,
+        stageInstruction: String?, a2aHop: Int?, attachImages: Boolean = true
+    ): Outcome {
+        when (val first = runSingleTurn(id, groupId, job.accountId, job.messageId, rawText, stageInstruction, a2aHop, attachImages)) {
+            is Outcome.Ok -> { recordSuccess(first.success.accountId, groupId); return first }
+            Outcome.Cancelled -> return Outcome.Cancelled
+            Outcome.Failed -> cooldownUntil[job.accountId] = System.currentTimeMillis() + COOLDOWN_MS
+        }
+        if (!job.autoRouted || !alive(id)) return Outcome.Failed
+        val group = store.group(groupId) ?: return Outcome.Failed
+        val replacement = pickAutoAccount(groupId, eligibleMembers(group), setOf(job.accountId))
+            ?: return Outcome.Failed
+        progressByMessage.remove(job.messageId)
+        updateMessage(id, groupId, job.messageId, true) {
+            it.accountId = replacement.account.id
+            it.senderName = replacement.account.name
+            it.colorHex = replacement.account.colorHex
+            it.autoRouted = true; it.status = GroupChatStatus.QUEUED
+            it.content = ""; it.error = null
+        }
+        val second = runSingleTurn(id, groupId, replacement.account.id, job.messageId, rawText, stageInstruction, a2aHop, attachImages)
+        when (second) {
+            is Outcome.Ok -> recordSuccess(second.success.accountId, groupId)
+            Outcome.Failed -> cooldownUntil[replacement.account.id] = System.currentTimeMillis() + COOLDOWN_MS
+            Outcome.Cancelled -> { }
+        }
+        return second
+    }
+
+    private fun recordSuccess(accountId: String, groupId: String) {
+        stickyByGroup[groupId] = accountId
+        cooldownUntil.remove(accountId)
+    }
+
+    // ---- @Muse auto-routing (iOS evaluateQuota / pickAutoAccount) ----
+
+    private data class QuotaEval(val depleted: Boolean, val stickyOk: Boolean, val tier: Int, val used: Int)
+
+    private fun evaluateQuota(accountId: String): QuotaEval {
+        fun depleted(s: String?): Boolean {
+            val v = (s ?: "").lowercase()
+            return v.contains("已用尽") || v.contains("耗尽") || v.contains("depleted") ||
+                v == "0%" || v == "已使用 100%"
+        }
+        fun low(s: String?): Boolean {
+            val v = (s ?: "").lowercase(); return v.contains("偏低") || v.contains("low")
+        }
+        fun unlimited(s: String?): Boolean {
+            val v = (s ?: "").lowercase(); return v.contains("无限") || v.contains("unlimited")
+        }
+        val d = store.quota[accountId] ?: return QuotaEval(false, true, 3, 50)
+        if (unlimited(d.planValue)) return QuotaEval(false, true, 0, 0)
+        val planDepleted = (d.planUsedPercent ?: -1) >= 100 || depleted(d.planValue)
+        val planLow = !planDepleted && ((d.planUsedPercent ?: -1) >= STICKY_MAX_USED || low(d.planValue))
+        val hasExtra = d.extraLabel != null || d.extraValue != null || d.extraUsedPercent != null
+        val extraDepleted = hasExtra && ((d.extraUsedPercent ?: -1) >= 100 || depleted(d.extraValue))
+        val extraLow = hasExtra && !extraDepleted &&
+            ((d.extraUsedPercent ?: -1) >= STICKY_MAX_USED || low(d.extraValue))
+        if (planDepleted) {
+            return if (hasExtra && !extraDepleted) {
+                QuotaEval(false, !extraLow, if (extraLow) 4 else 2,
+                    d.extraUsedPercent ?: if (extraLow) 90 else 35)
+            } else QuotaEval(true, false, 9, 100)
+        }
+        return QuotaEval(false, !planLow, if (planLow) 4 else 1,
+            d.planUsedPercent ?: if (planLow) 90 else 40)
+    }
+
+    private fun pickAutoAccount(groupId: String, eligible: List<Member>, excluded: Set<String>): Member? {
+        data class Candidate(
+            val member: Member, val index: Int, val cooling: Boolean,
+            val busy: Boolean, val eval: QuotaEval, val lastAssigned: Long
+        )
+        val now = System.currentTimeMillis()
+        val usable = mutableListOf<Candidate>()
+        eligible.forEachIndexed { index, member ->
+            if (member.account.id in excluded) return@forEachIndexed
+            val eval = evaluateQuota(member.account.id)
+            if (eval.depleted) return@forEachIndexed
+            usable.add(Candidate(
+                member, index,
+                (cooldownUntil[member.account.id] ?: 0L) > now,
+                member.account.id in activeAccountIds,
+                eval, lastAssignedAt[member.account.id] ?: 0L
+            ))
+        }
+        if (usable.isEmpty()) return null
+        val sticky = stickyByGroup[groupId]
+        val picked = usable.firstOrNull {
+            it.member.account.id == sticky && !it.busy && !it.cooling && it.eval.stickyOk
+        }?.member ?: usable.sortedWith(
+            compareBy({ it.cooling }, { it.busy }, { it.eval.tier },
+                { it.eval.used }, { it.lastAssigned }, { it.index })
+        )[0].member
+        lastAssignedAt[picked.account.id] = now
+        return picked
+    }
+
+    // ---- One turn ----
+
+    private suspend fun runSingleTurn(
+        id: String, groupId: String, accountId: String, messageId: String,
+        rawText: String, stageInstruction: String?, a2aHop: Int?,
+        attachImages: Boolean = true
+    ): Outcome {
+        if (!acquirePermit(id, accountId)) return Outcome.Cancelled
+        updateMessage(id, groupId, messageId, true) {
+            it.status = GroupChatStatus.PREPARING; it.error = null
+        }
+        var view: WebView? = null
+        var wasCold = false
+        val outcome = try {
+            performTurn(id, groupId, accountId, messageId, rawText, stageInstruction, a2aHop, attachImages) { v, cold ->
+                view = v; wasCold = cold
+            }
+        } finally {
+            if (isCurrent(id)) {
+                progressByMessage.remove(messageId)
+                view?.let { v ->
+                    mountedWebViews.removeAll { it === v }
+                    onMountChanged?.invoke()
+                    if (wasCold && queueRemains(groupId, messageId) &&
+                        webViews.existing(accountId) === v
+                    ) webViews.discard(accountId)
+                }
+            }
+            activeAccountIds.remove(accountId)
+        }
+        return outcome
+    }
+
+    private fun queueRemains(groupId: String, excluding: String): Boolean {
+        val group = store.group(groupId) ?: return false
+        return group.messages.any {
+            it.id != excluding && it.id in batchMessageIds && it.status == GroupChatStatus.QUEUED
+        }
+    }
+
+    private sealed class SendOutcome {
+        object Sent : SendOutcome()
+        object Cancelled : SendOutcome()
+        data class NoComposer(val message: String) : SendOutcome()
+        data class NeedsLogin(val message: String) : SendOutcome()
+        data class Failed(val message: String) : SendOutcome()
+    }
+
+    private suspend fun performTurn(
+        id: String, groupId: String, accountId: String, messageId: String,
+        rawText: String, stageInstruction: String?, a2aHop: Int?,
+        attachImages: Boolean = true,
+        onView: (WebView, Boolean) -> Unit
+    ): Outcome {
+        fun fail(status: GroupChatStatus, message: String): Outcome {
+            updateMessage(id, groupId, messageId, true) { it.status = status; it.error = message }
+            return Outcome.Failed
+        }
+        if (!waitForStartSlot(id)) return Outcome.Cancelled
+        val account = store.account(accountId)
+            ?: return fail(GroupChatStatus.FAILED, "This account was deleted before the prompt could be sent.")
+        // Apply this account's proxy (process-wide on Android) and
+        // wait for it before the page is touched. The permit already
+        // guaranteed no turn with a different route is active.
+        if (!webViews.prepareProxyFor(account)) {
+            return fail(GroupChatStatus.FAILED,
+                "This account's proxy could not be applied on this device, so nothing was sent. " +
+                    "Check its proxy settings, or turn the proxy off for this account.")
+        }
+        val group = store.group(groupId) ?: return Outcome.Failed
+
+        val eligible = eligibleMembers(group)
+        val role = group.members.firstOrNull { it.accountId == accountId }?.role
+        val fingerprint = group.sharedContext + "|" +
+            group.skills.filter { it.enabled }.joinToString(",") { it.name } + "|" + (role ?: "")
+        val syncKey = "$groupId|$accountId"
+        var a2aInstruction: String? = null
+        if (a2aHop != null && group.workflowMode == GroupWorkflowMode.A2A_RELAY &&
+            a2aHop < group.maxRelayHops
+        ) {
+            val peers = eligible.filter { it.account.id != accountId }.map { it.account.name }
+            if (peers.isNotEmpty()) {
+                a2aInstruction = GroupLogic.a2aRules(account.name, peers, group.maxRelayHops - a2aHop)
+            }
+        }
+        val prompt = GroupLogic.buildPrompt(
+            question = GroupLogic.stripRoutingMentions(rawText, eligible.map { it.account.name }),
+            role = role, sharedContext = group.sharedContext, skills = group.skills,
+            includeKnowledge = knowledgeSynced[syncKey] != fingerprint,
+            stageInstruction = stageInstruction, a2aInstruction = a2aInstruction
+        )
+
+        val wasCold = webViews.existing(accountId) == null
+        val view = webViews.webView(account)
+        onView(view, wasCold)
+        webViewsByAccount[accountId] = view
+        if (mountedWebViews.none { it === view }) {
+            mountedWebViews.add(view); onMountChanged?.invoke()
+        }
+        delay(300) // let the UI attach it; send-script visibility is geometry
+        if (!alive(id)) return Outcome.Cancelled
+
+        if (!waitForPage(id, view)) {
+            if (!alive(id)) return Outcome.Cancelled
+            return fail(GroupChatStatus.FAILED,
+                "muse.ai did not finish loading for this account. Check the connection, open the account once, then try again.")
+        }
+        installHooksAndWake(view)
+        // Dedicated-thread routing (upstream 2995c73, desktop parity):
+        // return to this member's bound thread, adopt a parked empty
+        // formal thread, or open a new side chat — so the prompt and
+        // its reply never land in whatever chat was left open. A
+        // draft in some other chat is left exactly where it is; the
+        // draft guard below then checks the thread we will send in.
+        val routing = prepareThreadBinding(id, groupId, accountId, view)
+        if (!alive(id)) return Outcome.Cancelled
+        if (composerHasDraft(view)) {
+            if (!alive(id)) return Outcome.Cancelled
+            return fail(GroupChatStatus.FAILED,
+                "This account has an unsent draft in its chat box, so nothing was sent — sending would have replaced it. Open the account, send or clear the draft, then try again.")
+        }
+        if (!alive(id)) return Outcome.Cancelled
+
+        updateMessage(id, groupId, messageId, true) { it.status = GroupChatStatus.SENDING }
+        val jobId = "job_" + UUID.randomUUID().toString().take(8)
+        pageJobs[jobId] = view to jobId
+        val sendJs = webViews.scripts.groupSend(jobId, prompt, if (attachImages) batchAttachments else emptyList())
+
+        var outcome = attemptSend(id, view, sendJs, jobId, 10)
+        if (outcome is SendOutcome.NoComposer && routing.boundThreadUrl == null && alive(id)) {
+            val path = android.net.Uri.parse(view.url ?: "").path ?: ""
+            if (path != "/" && path.isNotEmpty()) {
+                updateMessage(id, groupId, messageId, true) { it.status = GroupChatStatus.PREPARING }
+                progressByMessage[messageId] = "No chat box on that page — opening muse.ai home…"
+                onUpdate()
+                view.loadUrl(WebViewManager.MUSE_URL)
+                waitForPage(id, view)
+                if (!alive(id)) return Outcome.Cancelled
+                installHooksAndWake(view)
+                if (composerHasDraft(view)) {
+                    progressByMessage.remove(messageId)
+                    return fail(GroupChatStatus.FAILED,
+                        "This account has an unsent draft in its chat box, so nothing was sent — sending would have replaced it. Open the account, send or clear the draft, then try again.")
+                }
+                progressByMessage.remove(messageId)
+                updateMessage(id, groupId, messageId, true) { it.status = GroupChatStatus.SENDING }
+            }
+            outcome = attemptSend(id, view, sendJs, jobId, 24)
+        }
+
+        if (!alive(id)) {
+            if (outcome is SendOutcome.Sent) knowledgeSynced[syncKey] = fingerprint
+            return Outcome.Cancelled
+        }
+        when (outcome) {
+            SendOutcome.Cancelled -> return Outcome.Cancelled
+            is SendOutcome.NeedsLogin -> return fail(GroupChatStatus.NEEDS_LOGIN, outcome.message)
+            is SendOutcome.Failed -> return fail(GroupChatStatus.FAILED, outcome.message)
+            is SendOutcome.NoComposer -> return fail(GroupChatStatus.FAILED, outcome.message)
+            SendOutcome.Sent -> { }
+        }
+        knowledgeSynced[syncKey] = fingerprint
+        sentMessageIds.add(messageId); sentAccountIds.add(accountId)
+        progressByMessage.remove(messageId)
+        updateMessage(id, groupId, messageId, true) {
+            it.status = GroupChatStatus.WAITING; it.error = null
+        }
+        return poll(id, groupId, accountId, account.name, messageId, view, jobId,
+            routing.boundThreadUrl, routing.expectedNewThread)
+    }
+
+    private data class ThreadRouting(
+        val boundThreadUrl: String?,
+        val expectedNewThread: Boolean
+    )
+
+    private fun saveThreadBinding(
+        id: String, groupId: String, accountId: String, url: String
+    ) {
+        if (!isCurrent(id)) return
+        val group = store.group(groupId) ?: return
+        val memberKey = "muse:$accountId"
+        if (group.threadBindings[memberKey] == url) return
+        group.threadBindings[memberKey] = url
+        store.saveGroups()
+    }
+
+    /** Desktop's pre-send dedicated-thread routing: reuse the bound
+     *  thread (return-click, then navigate), adopt a parked empty
+     *  formal thread, or click "New side chat". Best-effort like
+     *  desktop: if nothing binds, the send proceeds in the open chat
+     *  and the poll lock captures the formal URL once anchored. */
+    private suspend fun prepareThreadBinding(
+        id: String, groupId: String, accountId: String, view: WebView
+    ): ThreadRouting {
+        val patterns = listOf("/c/", "/chat/", "/thread/", "/s/")
+        val memberKey = "muse:$accountId"
+        var bound = store.group(groupId)?.threadBindings?.get(memberKey)
+            ?.let { GroupThreadHelper.normalizeGroupThreadUrl(it, patterns) }
+        var expectedNewThread = false
+        val probeJs = webViews.scripts.groupThreadProbe()
+
+        val existingBound = bound
+        if (existingBound != null) {
+            val probe = view.evalJson(probeJs)
+            val curUrl = GroupThreadHelper.captureThreadUrl(
+                view.url ?: "",
+                probe?.optString("url")?.takeIf { it.isNotEmpty() },
+                false, patterns) ?: (view.url ?: "")
+            if (GroupThreadHelper.boundThreadUrlMismatch(curUrl, existingBound)) {
+                var arrived = false
+                for (attempt in 0 until 2) {
+                    if (!alive(id)) break
+                    view.evalJson(webViews.scripts.groupReturnToThread(existingBound))
+                    delay(650)
+                    val p2 = view.evalJson(probeJs)
+                    val u2 = GroupThreadHelper.captureThreadUrl(
+                        view.url ?: "",
+                        p2?.optString("url")?.takeIf { it.isNotEmpty() },
+                        false, patterns) ?: ""
+                    if (!GroupThreadHelper.boundThreadUrlMismatch(u2, existingBound)) {
+                        arrived = true
+                        break
+                    }
+                }
+                if (!arrived) {
+                    view.loadUrl(existingBound)
+                    waitForPage(id, view)
+                    installHooksAndWake(view)
+                }
+            }
+        } else {
+            val host = android.net.Uri.parse(view.url ?: "").host ?: ""
+            if (GroupThreadHelper.isMuseHost(host)) {
+                val probe = view.evalJson(probeJs)
+                val adopted = probe?.let {
+                    GroupThreadHelper.canAdoptCurrentEmptyThread(it, patterns)
+                }
+                if (adopted != null) {
+                    bound = adopted
+                    saveThreadBinding(id, groupId, accountId, adopted)
+                } else if (probe?.optBoolean("composerEmpty", true) != false) {
+                    // Only open a new side chat over an empty composer:
+                    // a draft in the open chat must never be navigated
+                    // away from (the draft guard reports it instead).
+                    val beforeFormal = probe?.let {
+                        GroupThreadHelper.probeThreadUrl(it, patterns)
+                    }
+                    val clickRes = view.evalJson(webViews.scripts.groupNewThreadClick())
+                    if (clickRes?.optBoolean("clicked") == true) {
+                        expectedNewThread = true
+                        for (attempt in 0 until 8) {
+                            if (!alive(id)) break
+                            delay(350)
+                            val p2 = view.evalJson(probeJs) ?: continue
+                            val afterFormal =
+                                GroupThreadHelper.probeThreadUrl(p2, patterns)
+                            if (afterFormal != null && afterFormal != beforeFormal) {
+                                bound = afterFormal
+                                saveThreadBinding(id, groupId, accountId, afterFormal)
+                                break
+                            }
+                            if (p2.optBoolean("hasComposer") &&
+                                p2.optString("pathname").contains("/new")) break
+                        }
+                    }
+                }
+            }
+        }
+        return ThreadRouting(bound, expectedNewThread)
+    }
+
+    private suspend fun attemptSend(
+        id: String, view: WebView, sendJs: String, jobId: String, attempts: Int
+    ): SendOutcome {
+        var lastNoComposer =
+            "No chat input found on the current page. Please switch to that account's page to check its sign-in status."
+        for (attempt in 0 until attempts) {
+            if (!alive(id)) return SendOutcome.Cancelled
+            val result = view.evalJson(sendJs)
+            if (result != null) {
+                if (result.optBoolean("ok")) return SendOutcome.Sent
+                val status = result.optString("status").ifEmpty { "error" }
+                val message = result.optString("error").trim().ifEmpty { "Send failed." }
+                when (status) {
+                    "no_composer", "retry_soon" -> lastNoComposer = message
+                    "needs_auth", "logged_out" -> return SendOutcome.NeedsLogin(message)
+                    else -> return SendOutcome.Failed(message)
+                }
+            } else if (pageHasJob(view, jobId)) {
+                // Result lost but the in-page job exists: may already have
+                // sent. Retrying could deliver the prompt twice.
+                return SendOutcome.Sent
+            }
+            if (attempt < attempts - 1) delay(500)
+        }
+        return SendOutcome.NoComposer(lastNoComposer)
+    }
+
+    private suspend fun poll(
+        id: String, groupId: String, accountId: String, accountName: String,
+        messageId: String, view: WebView, jobId: String,
+        boundThreadUrl: String?, expectedNewThread: Boolean
+    ): Outcome {
+        val deadline = System.currentTimeMillis() + POLL_DEADLINE_MS
+        var silent = 0
+        var lastRealText = ""
+        var boundThreadUrl = boundThreadUrl
+        var boundLockedOrSampled = false
+        var mismatchSince: Long? = null
+        var returnAttempts = 0
+        val patterns = listOf("/c/", "/chat/", "/thread/", "/s/")
+        while (System.currentTimeMillis() < deadline) {
+            delay(700)
+            if (!alive(id)) return Outcome.Cancelled
+            // Rebuilt every poll: the bound URL can be captured
+            // mid-turn, and the poll script's anti-contamination
+            // lock keys off it.
+            val pollJs = webViews.scripts.groupPoll(
+                jobId, accountName, boundThreadUrl, expectedNewThread)
+            val result = view.evalJson(pollJs)
+            if (result == null) {
+                if (!alive(id)) return Outcome.Cancelled
+                silent++
+                if (silent >= 25) {
+                    updateMessage(id, groupId, messageId, true) {
+                        it.status = GroupChatStatus.FAILED
+                        it.error = "This account's page stopped responding (Android may have reclaimed its renderer for memory). The prompt was sent — open the account to see the chat itself."
+                    }
+                    return Outcome.Failed
+                }
+                continue
+            }
+            if (!alive(id)) return Outcome.Cancelled
+            silent = 0
+            val text = result.optString("text").trim()
+
+            // Dedicated-thread bookkeeping (desktop parity): capture
+            // the formal thread URL once anchored, and never read a
+            // reply out of a different thread than the bound one.
+            val diag = result.optJSONObject("diag")
+            val jsThreadId = diag?.optString("jsThreadId")?.takeIf { it.isNotEmpty() }
+            val anchorConfirmed = diag?.optBoolean("anchorConfirmed") ?: false
+            val boundId = boundThreadUrl?.let { GroupThreadHelper.threadIdFromUrl(it) }
+            val staleRecovery = GroupThreadHelper.staleBoundRecovery(
+                expectedNewThread, boundId, jsThreadId, anchorConfirmed,
+                diag?.optString("anchorEvidence"), boundLockedOrSampled)
+            if (boundThreadUrl == null || staleRecovery) {
+                val captured = GroupThreadHelper.captureThreadUrl(
+                    view.url ?: "",
+                    diag?.optString("locationHref")?.takeIf { it.isNotEmpty() },
+                    anchorConfirmed || staleRecovery, patterns)
+                if (captured != null && captured != boundThreadUrl) {
+                    boundThreadUrl = captured
+                    saveThreadBinding(id, groupId, accountId, captured)
+                }
+            }
+            val boundIdNow = boundThreadUrl?.let { GroupThreadHelper.threadIdFromUrl(it) }
+            val managerMismatch = GroupThreadHelper.boundThreadUrlMismatch(
+                view.url ?: "", boundThreadUrl)
+            val diffFormal = boundIdNow != null && jsThreadId != null &&
+                boundIdNow != jsThreadId
+            val anchorTrusted = anchorConfirmed && !diffFormal
+            if (anchorTrusted && boundIdNow != null) boundLockedOrSampled = true
+            val mismatchBlocked = GroupThreadHelper.urlMismatchBlocked(
+                managerMismatch,
+                boundThreadUrl != null && !managerMismatch,
+                diag?.optBoolean("jsUrlMismatch") ?: false,
+                diag?.optBoolean("urlMatch") == true,
+                anchorTrusted, boundIdNow, jsThreadId, staleRecovery)
+            if (mismatchBlocked &&
+                result.optString("state").ifEmpty { "streaming" } != "done") {
+                val since = mismatchSince ?: System.currentTimeMillis()
+                    .also { mismatchSince = it }
+                val mismatchMs = System.currentTimeMillis() - since
+                if (GroupThreadHelper.mismatchPreservedDone(mismatchMs, lastRealText.length)) {
+                    updateMessage(id, groupId, messageId, true) {
+                        it.content = lastRealText
+                        it.status = GroupChatStatus.DONE
+                        it.error = null
+                    }
+                    return Outcome.Ok(Success(accountId, accountName, lastRealText))
+                }
+                // Mobile never navigate-recovers mid-poll (that would
+                // drop the in-page job); "navigate_recover" degrades
+                // to another return-click, then the 180s error.
+                if (mismatchMs >= 180_000) {
+                    updateMessage(id, groupId, messageId, true) {
+                        it.status = GroupChatStatus.FAILED
+                        it.error = "This member's page left its dedicated chat. " +
+                            "Switch back to the original chat and retry."
+                    }
+                    return Outcome.Failed
+                }
+                when (GroupThreadHelper.mismatchAction(
+                    false, mismatchMs, returnAttempts, false,
+                    lastRealText.isNotEmpty())) {
+                    "return", "navigate_recover" -> boundThreadUrl?.let { bound ->
+                        returnAttempts++
+                        view.evalJson(webViews.scripts.groupReturnToThread(bound))
+                    }
+                    "error_background", "error_foreground" -> {
+                        updateMessage(id, groupId, messageId, true) {
+                            it.status = GroupChatStatus.FAILED
+                            it.error = "This member's page left its dedicated chat. " +
+                                "Switch back to the original chat and retry."
+                        }
+                        return Outcome.Failed
+                    }
+                }
+                continue
+            }
+            mismatchSince = null
+            when (result.optString("state").ifEmpty { "streaming" }) {
+                "streaming" -> {
+                    if (result.optBoolean("transient")) {
+                        if (lastRealText.isEmpty() && text.isNotEmpty() &&
+                            progressByMessage[messageId] != text
+                        ) { progressByMessage[messageId] = text; onUpdate() }
+                    } else if (text.isNotEmpty() && text != lastRealText) {
+                        boundLockedOrSampled = true
+                        lastRealText = text
+                        progressByMessage.remove(messageId)
+                        updateMessage(id, groupId, messageId, false) { it.content = text }
+                    }
+                }
+                "done" -> {
+                    val reply = text.ifEmpty { lastRealText }
+                    updateMessage(id, groupId, messageId, true) {
+                        if (reply.isNotEmpty()) it.content = reply
+                        it.status = GroupChatStatus.DONE; it.error = null
+                    }
+                    return Outcome.Ok(Success(accountId, accountName, reply))
+                }
+                "stalled_retry", "sending_stall_reconcile" -> {
+                    // Desktop reloads and resends; we will not risk a duplicate.
+                    updateMessage(id, groupId, messageId, true) {
+                        it.status = GroupChatStatus.FAILED
+                        it.error = "The message looks stuck in \"sending\" on this account. It was not resent automatically, to avoid sending it twice — open the account to check the chat."
+                    }
+                    return Outcome.Failed
+                }
+                "needs_auth" -> {
+                    updateMessage(id, groupId, messageId, true) {
+                        it.status = GroupChatStatus.NEEDS_LOGIN
+                        it.error = result.optString("error").trim()
+                            .ifEmpty { "This account needs attention on its own page." }
+                    }
+                    return Outcome.Failed
+                }
+                else -> {
+                    val message = result.optString("error").trim().ifEmpty { "Reply error." }
+                    updateMessage(id, groupId, messageId, true) {
+                        it.status = if (isTimeoutMessage(message)) GroupChatStatus.TIMED_OUT
+                        else GroupChatStatus.FAILED
+                        it.error = message
+                    }
+                    return Outcome.Failed
+                }
+            }
+        }
+        updateMessage(id, groupId, messageId, true) {
+            it.status = GroupChatStatus.TIMED_OUT
+            it.error = if (lastRealText.isEmpty())
+                "No reply after 5 minutes. The prompt was sent — open the account to check the chat."
+            else "Still working after 5 minutes, so this may be a partial reply. Open the account to see the rest."
+        }
+        return Outcome.Failed
+    }
+
+    private fun isTimeoutMessage(m: String): Boolean =
+        m.contains("but no new reply was received") ||
+            m.contains("No new reply detected after sending") ||
+            m.contains("No send request detected") ||
+            m.contains("sending was not triggered automatically")
+
+    private suspend fun waitForPage(id: String, view: WebView): Boolean {
+        val start = System.currentTimeMillis()
+        var lastRouteReady = false
+        while (System.currentTimeMillis() - start < 35_000) {
+            if (!alive(id)) return false
+            val url = view.url
+            // Route-ready matters as much as loaded: a page loaded
+            // under another account's proxy is being reloaded under
+            // this account's (WebViewManager.webView), and sending
+            // before that reload lands would use the old exit IP.
+            val accountId = webViewsByAccount.entries
+                .firstOrNull { it.value === view }?.key
+            val routeReady = accountId == null || webViews.proxyRouteReady(accountId)
+            lastRouteReady = routeReady
+            if (routeReady && url != null &&
+                (android.net.Uri.parse(url).host ?: "").endsWith("muse.ai")
+            ) {
+                if (view.progress >= 100) return true
+                if (System.currentTimeMillis() - start > 20_000) return true
+            }
+            delay(250)
+        }
+        // Never send on a page whose route is not this account's.
+        return view.url != null && lastRouteReady
+    }
+
+    private suspend fun installHooksAndWake(view: WebView) {
+        view.evalJs(webViews.scripts.raf)
+        view.evalJs(webViews.scripts.netHook)
+        val connecting = view.evalJson(webViews.scripts.wake)?.optBoolean("connecting") == true
+        delay(380)
+        if (connecting) {
+            for (i in 0 until 7) {
+                delay(450)
+                if (view.evalJson(webViews.scripts.wake)?.optBoolean("connecting") != true) break
+            }
+        }
+    }
+
+    private suspend fun composerHasDraft(view: WebView): Boolean =
+        view.evalJson(webViews.scripts.composerDraft())?.optBoolean("draft") == true
+
+    private suspend fun pageHasJob(view: WebView, jobId: String): Boolean =
+        JsResult.asBoolean(view.evalJs(
+            "Boolean(window.__museGroupJobs && window.__museGroupJobs['$jobId'])"
+        ))
+
+    private fun eligibleMembers(group: GroupChatGroup): List<Member> {
+        val seen = mutableSetOf<String>()
+        val out = mutableListOf<Member>()
+        for (member in group.members) {
+            if (!seen.add(member.accountId)) continue
+            store.account(member.accountId)?.let { out.add(Member(it, member.role)) }
+        }
+        return out
+    }
+
+    private fun updateMessage(
+        id: String, groupId: String, messageId: String, persist: Boolean,
+        mutate: (GroupChatMessage) -> Unit
+    ) {
+        if (!isCurrent(id)) return
+        val group = store.group(groupId) ?: return
+        group.messages.firstOrNull { it.id == messageId }?.let {
+            mutate(it)
+            if (persist) store.saveGroups()
+            onUpdate()
+        }
+    }
+}

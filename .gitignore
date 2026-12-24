@@ -1,0 +1,36 @@
+node_modules/
+dist/
+dist-renderer/
+dist-mobile/
+dist-tests/
+.DS_Store
+*.log
+*.musebackup
+muse-accounts-*.json
+icons/AppIcon.iconset/
+icons/dmg-bg.png
+windows/src-tauri/target/
+dist-windows/
+dist-release/
+
+# Local instruction notes, never part of the repo
+CARA-PAKAI*.txt
+
+# iOS / Xcode (ios/)
+xcuserdata/
+*.xcuserstate
+DerivedData/
+*.xcarchive
+*.ipa
+
+# Android signing keys (android/) — never commit a keystore
+*.jks
+*.keystore
+
+# Android build artifacts
+*.apk
+android-test-apk/
+CARA-PAKAI*.txt
+
+**/xcuserdata/
+*.xcuserstate

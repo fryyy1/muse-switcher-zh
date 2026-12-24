@@ -1,0 +1,345 @@
+package com.fallahibagaskara.museswitcher
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONArray
+
+/**
+ * Foreground service that keeps auto-approve alive while the user is
+ * away from the phone. It owns up to [MAX_ACCOUNTS] hidden WebViews
+ * (one per auto-approve account, bound to that account's profile,
+ * laid out at phone size so approval buttons have real geometry),
+ * loads the muse.ai root page — the global shell whose Approvals
+ * panel surfaces pending cards from every chat, not just the last
+ * chat the user happened to open — and lets the watcher script
+ * (Filtered or Full, per account; "Always allow" never clicked) open
+ * that panel itself, open a per-chat "A task needs review" Review
+ * sheet, and click one-time Allow buttons. If root has neither a
+ * Review bar nor a panel entry, the script falls back to the last
+ * chat URL the foreground app saved for the account (passed in on
+ * every tick below), where the Review bar flow takes over. When more
+ * than [MAX_ACCOUNTS] accounts are ON, the watched batch rotates
+ * every 60 seconds.
+ *
+ * Accounts with an active proxy are skipped: Android's proxy is
+ * app-wide and this service must never fetch an account's page
+ * direct, bypassing its proxy with its cookies attached.
+ */
+class AutoApproveService : Service() {
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val views = linkedMapOf<String, WebView>()
+    private lateinit var store: AppStore
+    private var ticking = false
+    private var rotation = 0
+    private var tickCount = 0
+
+    companion object {
+        const val ACTION_START = "com.fallahibagaskara.museswitcher.AA_START"
+        const val ACTION_STOP = "com.fallahibagaskara.museswitcher.AA_STOP"
+        const val MAX_ACCOUNTS = 4
+        private const val CHANNEL_ID = "auto_approve"
+        private const val NOTIF_ID = 4711
+        private const val PREFS = "auto_approve_bg"
+        private const val KEY_ENABLED = "enabled"
+
+        @Volatile var running: Boolean = false
+            private set
+
+        fun isEnabled(context: Context): Boolean =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_ENABLED, false)
+
+        fun lastUrlKey(accountId: String) = "last_url_$accountId"
+
+        fun saveLastUrl(context: Context, accountId: String, url: String?) {
+            if (url.isNullOrEmpty() || !url.startsWith("https://")) return
+            val uri = try { android.net.Uri.parse(url) } catch (e: Exception) { return }
+            val host = uri.host ?: ""
+            if (host != "muse.ai" && !host.endsWith(".muse.ai")) return
+            // Chat pages only: the foreground tick used to save
+            // whatever page was on screen, so leaving a chat for
+            // root/Settings overwrote the last-chat URL with a
+            // page that has no Review bar — the fallback then
+            // navigated nowhere useful.
+            val path = uri.path ?: ""
+            if (!path.startsWith("/chat/") && !path.startsWith("/c/")
+                && !path.startsWith("/thread/")) return
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString(lastUrlKey(accountId), url).apply()
+        }
+
+        fun lastUrl(context: Context, accountId: String): String =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(lastUrlKey(accountId), null) ?: ""
+
+        fun start(context: Context) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_ENABLED, true).apply()
+            val intent = Intent(context, AutoApproveService::class.java)
+                .setAction(ACTION_START)
+            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
+            else context.startService(intent)
+        }
+
+        fun stop(context: Context) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_ENABLED, false).apply()
+            val intent = Intent(context, AutoApproveService::class.java)
+                .setAction(ACTION_STOP)
+            try { context.startService(intent) } catch (e: Exception) {
+                context.stopService(Intent(context, AutoApproveService::class.java))
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        L10n.init(this) // notification wording follows the app language
+        store = AppStore(this)
+        val nm = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(NotificationChannel(
+                CHANNEL_ID, "Auto-approve", NotificationManager.IMPORTANCE_LOW
+            ).apply { description = L10n.tr("Keeps auto-approve running in the background") })
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            shutdown()
+            return START_NOT_STICKY
+        }
+        val accounts = watchedAccounts()
+        if (accounts.isEmpty()) {
+            // Nothing to watch: never linger as a foreground service.
+            getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_ENABLED, false).apply()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        startForegroundCompat(notification(accounts.map { it.name }))
+        running = true
+        syncViews(accounts)
+        startTicking()
+        return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Swiped from recents: the whole point is to keep watching.
+        if (isEnabled(this) && watchedAccounts().isNotEmpty()) {
+            try { start(this) } catch (e: Exception) { /* system refused; stay stopped */ }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onDestroy() {
+        running = false
+        handler.removeCallbacksAndMessages(null)
+        views.values.forEach { v ->
+            try { v.stopLoading(); v.destroy() } catch (e: Exception) { }
+        }
+        views.clear()
+        super.onDestroy()
+    }
+
+    private fun shutdown() {
+        running = false
+        handler.removeCallbacksAndMessages(null)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun eligibleAccounts(): List<MuseAccount> =
+        store.accounts.filter { it.autoApprove && it.proxy?.isActive != true }
+
+    /** The batch watched right now: max [MAX_ACCOUNTS], rotating. */
+    private fun watchedAccounts(): List<MuseAccount> {
+        val all = eligibleAccounts()
+        if (all.size <= MAX_ACCOUNTS) return all
+        val start = (rotation * MAX_ACCOUNTS) % all.size
+        return (0 until MAX_ACCOUNTS).map { all[(start + it) % all.size] }
+    }
+
+    private fun syncViews(accounts: List<MuseAccount>) {
+        val wanted = accounts.map { it.id }.toSet()
+        val gone = views.keys.filter { it !in wanted }
+        for (id in gone) {
+            views.remove(id)?.let { v ->
+                try { v.stopLoading(); v.destroy() } catch (e: Exception) { }
+            }
+        }
+        for (acc in accounts) {
+            if (views.containsKey(acc.id)) continue
+            views[acc.id] = makeView(acc)
+        }
+        // Refresh notification text with current account names.
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIF_ID, notification(accounts.map { it.name }))
+    }
+
+    @Suppress("SetJavaScriptEnabled")
+    private fun makeView(account: MuseAccount): WebView {
+        val view = WebView(applicationContext)
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            WebViewCompat.setProfile(view, account.id)
+        }
+        val s = view.settings
+        s.javaScriptEnabled = true
+        s.domStorageEnabled = true
+        s.userAgentString = WebViewManager.DESKTOP_UA
+        s.useWideViewPort = true
+        s.loadWithOverviewMode = true
+        try {
+            val profile = ProfileStore.getInstance().getOrCreateProfile(account.id)
+            profile.cookieManager.setAcceptCookie(true)
+            profile.cookieManager.setAcceptThirdPartyCookies(view, true)
+        } catch (e: Exception) { }
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(
+                view, Scripts(this).autoApprove(true, account.autoApproveFull),
+                setOf("https://muse.ai", "https://*.muse.ai")
+            )
+        }
+        view.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(v: WebView?, url: String?) {
+                // Fallback injection + flag re-apply, same as foreground.
+                val full = store.account(account.id)?.autoApproveFull ?: false
+                v?.evaluateJavascript(
+                    Scripts(this@AutoApproveService).autoApprove(true, full), null)
+            }
+        }
+        // Real geometry, never attached: the watcher's visibility and
+        // size checks need a laid-out page, not a 0x0 view.
+        view.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(1920, android.view.View.MeasureSpec.EXACTLY)
+        )
+        view.layout(0, 0, 1080, 1920)
+        // Root, not the last-open chat: pending approvals from other
+        // chats/agents only surface in the global Approvals panel,
+        // which the hidden watcher opens itself. Loading a single
+        // chat page was why cards outside that chat never appeared.
+        view.loadUrl(WebViewManager.MUSE_URL)
+        return view
+    }
+
+    private fun startTicking() {
+        if (ticking) return
+        ticking = true
+        val tick = object : Runnable {
+            override fun run() {
+                if (!running) { ticking = false; return }
+                // Accounts/settings may have changed while backgrounded.
+                store = AppStore(this@AutoApproveService)
+                tickCount++
+                if (tickCount % 12 == 0) rotation++ // rotate batch / 60s
+                val accounts = watchedAccounts()
+                if (accounts.isEmpty()) { shutdown(); ticking = false; return }
+                syncViews(accounts)
+                for ((id, view) in views) {
+                    try {
+                        view.onResume()
+                        view.resumeTimers()
+                        val full = store.account(id)?.autoApproveFull ?: false
+                        val lastChat = lastUrl(this@AutoApproveService, id)
+                        view.evaluateJavascript(
+                            "window.__museAutoApprove = true;" +
+                            "window.__museAutoApproveFull = $full;" +
+                            "window.__museAutoApproveHidden = true;" +
+                            "window.__museAutoApproveLastChatUrl = " +
+                            org.json.JSONObject.quote(lastChat) + ";" +
+                            "if (typeof window.__museScanAutoApprove === 'function')" +
+                            " window.__museScanAutoApprove();", null)
+                        drainLog(id, view)
+                    } catch (e: Exception) { }
+                }
+                handler.postDelayed(this, 5000)
+            }
+        }
+        handler.postDelayed(tick, 5000)
+    }
+
+    private fun drainLog(accountId: String, view: WebView) {
+        val account = store.account(accountId) ?: return
+        view.evaluateJavascript(
+            "JSON.stringify((typeof window.__museAutoApproveDrainLog === 'function')" +
+            " ? window.__museAutoApproveDrainLog() : [])"
+        ) { raw ->
+            try {
+                val text = org.json.JSONTokener(raw ?: "[]").nextValue() as? String ?: return@evaluateJavascript
+                val arr = JSONArray(text)
+                if (arr.length() == 0) return@evaluateJavascript
+                val entries = mutableListOf<AutoApproveLogEntry>()
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    entries.add(AutoApproveLogEntry(
+                        accountId = accountId,
+                        accountName = account.name,
+                        at = item.optLong("at", System.currentTimeMillis()),
+                        label = item.optString("label", "Allow").take(32)
+                    ))
+                }
+                if (entries.isNotEmpty()) store.appendAutoApproveLog(entries)
+            } catch (e: Exception) { }
+        }
+    }
+
+    private fun notification(names: List<String>): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = PendingIntent.getService(
+            this, 1,
+            Intent(this, AutoApproveService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val text = if (names.isEmpty()) "Watching for approvals"
+            else "Watching: " + names.joinToString(", ")
+        val builder = if (Build.VERSION.SDK_INT >= 26) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION") Notification.Builder(this)
+        }
+        return builder
+            .setContentTitle(L10n.tr("Muse Switcher — auto-approve active"))
+            .setContentText(L10n.tr(text))
+            .setSmallIcon(applicationInfo.icon)
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(
+                null, L10n.tr("Stop"), stopIntent).build())
+            .build()
+    }
+
+    private fun startForegroundCompat(notif: Notification) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(
+                NOTIF_ID, notif,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+}

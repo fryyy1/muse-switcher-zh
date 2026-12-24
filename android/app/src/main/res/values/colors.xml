@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- White to match the desktop app icon's card (icons/icon512.png);
+         the adaptive foreground is that same mark. -->
+    <color name="ic_launcher_background">#FFFFFF</color>
+</resources>

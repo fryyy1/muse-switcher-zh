@@ -1,0 +1,178 @@
+package com.fallahibagaskara.museswitcher
+
+import android.content.Context
+import android.webkit.WebView
+import kotlinx.coroutines.suspendCancellableCoroutine
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
+import kotlin.coroutines.resume
+
+/**
+ * Android's evaluateJavascript returns a JSON-encoded value: a JS string
+ * comes back as a string inside a string ("\"hello\""), undefined/null as
+ * the literal "null", booleans/numbers bare. iOS handed the native value
+ * over directly, so every script result goes through this one decoder —
+ * never ad-hoc unquoting at call sites.
+ */
+object JsResult {
+    /** Decoded value: String / Boolean / Number / JSONObject / JSONArray / null. */
+    fun decode(raw: String?): Any? {
+        if (raw == null) return null
+        val t = raw.trim()
+        if (t.isEmpty() || t == "null" || t == "undefined") return null
+        return try {
+            val v = JSONTokener(t).nextValue()
+            if (v == JSONObject.NULL) null else v
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    fun asString(raw: String?): String? = decode(raw) as? String
+    fun asBoolean(raw: String?): Boolean = decode(raw) as? Boolean ?: false
+
+    /** Scripts return JSON.stringify(...), i.e. a JSON string holding JSON. */
+    fun asJsonObject(raw: String?): JSONObject? {
+        val s = asString(raw) ?: return decode(raw) as? JSONObject
+        return try { JSONObject(s) } catch (e: Exception) { null }
+    }
+}
+
+/** evaluateJavascript as a cancellable suspend call; null on any failure. */
+suspend fun WebView.evalJs(script: String): String? = suspendCancellableCoroutine { cont ->
+    try {
+        evaluateJavascript(script) { value ->
+            if (cont.isActive) cont.resume(value)
+        }
+    } catch (e: Exception) {
+        if (cont.isActive) cont.resume(null)
+    }
+}
+
+suspend fun WebView.evalJson(script: String): JSONObject? = JsResult.asJsonObject(evalJs(script))
+
+/**
+ * The desktop/iOS scripts, extracted programmatically from the iOS sources
+ * into assets (never retyped): quota.js is Quota.swift's document-start
+ * runtime, group-send/group-poll are GroupChatScripts' builders with their
+ * three interpolations left as __MUSE_*_JSON__ placeholders, adapter.json
+ * is the muse.ai site adapter with its Mandarin matchers verbatim.
+ */
+class Scripts(private val context: Context) {
+    private fun asset(name: String): String =
+        context.assets.open(name).bufferedReader(Charsets.UTF_8).use { it.readText() }
+
+    val quota: String = asset("quota.js")
+    private val autoApproveTemplate: String = asset("auto-approve.js")
+
+    /**
+     * Per-account auto-approve watcher with this account's mode baked
+     * in (identical script to iOS). Native code can flip
+     * window.__museAutoApprove / __museAutoApproveFull live when the
+     * user changes the mode.
+     */
+    fun autoApprove(enabled: Boolean, full: Boolean = false): String = autoApproveTemplate
+        .replace("__MUSE_AUTO_APPROVE_INITIAL__", if (enabled) "true" else "false")
+        .replace("__MUSE_AUTO_APPROVE_FULL__",
+            if (enabled && full) "true" else "false")
+    val raf: String = asset("raf.js")
+    val netHook: String = asset("nethook.js")
+    val wake: String = asset("wake.js")
+    private val sendTemplate: String = asset("group-send.js")
+    private val pollTemplate: String = asset("group-poll.js")
+    private val probeTemplate: String = asset("group-probe.js")
+    private val newThreadTemplate: String = asset("group-new-thread.js")
+    private val returnTemplate: String = asset("group-return.js")
+    val adapterJson: String = asset("adapter.json").trim()
+
+    fun groupSend(
+        jobId: String, promptText: String,
+        attachments: List<GroupChatAttachment> = emptyList()
+    ): String = sendTemplate
+        .replace("__MUSE_ADAPTER_JSON__", adapterJson)
+        .replace("__MUSE_JOB_JSON__", JSONObject.quote(jobId))
+        .replace("__MUSE_PROMPT_JSON__", JSONObject.quote(promptText))
+        .replace("__MUSE_ATTACHMENTS_JSON__",
+            JSONArray().also { a -> attachments.forEach { a.put(it.toJson()) } }.toString())
+
+    /** Upstream stop: click the page's own Stop button only. */
+    fun groupStop(): String = """
+        (() => { try {
+          const adapter = $adapterJson;
+          const isVis = (el) => {
+            if (!el || !el.isConnected) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width < 12 || r.height < 12) return false;
+            try { const st = getComputedStyle(el);
+              if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.05) return false;
+            } catch (_) {}
+            return true;
+          };
+          for (const sel of (adapter.stopButtonSelectors || [])) {
+            if (!sel) continue;
+            try { for (const b of document.querySelectorAll(sel)) {
+              if (!b.disabled && isVis(b)) { b.click(); return JSON.stringify({ clicked: true }); }
+            } } catch (_) {}
+          }
+          for (const b of document.querySelectorAll('button, [role="button"]')) {
+            if (b.disabled || !isVis(b)) continue;
+            const lbl = ((b.getAttribute('aria-label') || '') + ' ' +
+              (b.getAttribute('title') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+            if (/^(?:stop|停止|停止生成|停止產生|中止|abort|cancel generation)$/.test(lbl) ||
+                /stop\s+(?:generating|streaming|response)|停止生成/.test(lbl)) {
+              b.click(); return JSON.stringify({ clicked: true });
+            }
+          }
+          return JSON.stringify({ clicked: false });
+        } catch (_) { return JSON.stringify({ clicked: false }); } })();
+    """.trimIndent()
+
+    fun groupPoll(
+        jobId: String, memberAlias: String,
+        boundThreadUrl: String? = null, expectedNewThread: Boolean = false
+    ): String = pollTemplate
+        .replace("__MUSE_ADAPTER_JSON__", adapterJson)
+        .replace("__MUSE_JOB_JSON__", JSONObject.quote(jobId))
+        .replace("__MUSE_ALIAS_JSON__", JSONObject.quote(memberAlias))
+        .replace("__MUSE_BOUND_JSON__",
+            boundThreadUrl?.let { JSONObject.quote(it) } ?: "null")
+        .replace("__MUSE_EXPECTED_NEW__", if (expectedNewThread) "true" else "false")
+
+    /** Dedicated-thread routing scripts (upstream 2995c73), extracted
+     *  from the iOS builders the same way as group-send/group-poll. */
+    fun groupThreadProbe(): String = probeTemplate
+        .replace("__MUSE_ADAPTER_JSON__", adapterJson)
+
+    fun groupNewThreadClick(): String = newThreadTemplate
+        .replace("__MUSE_ADAPTER_JSON__", adapterJson)
+
+    fun groupReturnToThread(boundThreadUrl: String): String = returnTemplate
+        .replace("__MUSE_URL_JSON__", JSONObject.quote(boundThreadUrl))
+
+    /** iOS composerHasDraft, adapter injected the same way. */
+    fun composerDraft(): String = """
+        (() => { try {
+          const adapter = $adapterJson;
+          const usable = (el) => {
+            if (!el || el.disabled || el.readOnly) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width < 80 || r.height < 16) return false;
+            const ph = ((el.getAttribute('placeholder') || el.getAttribute('aria-label') || '') + '').toLowerCase();
+            if (/\b(search|filter)\b|搜索|筛选/.test(ph)) return false;
+            return true;
+          };
+          for (const sel of (adapter.composerSelectors || [])) {
+            try {
+              const matched = Array.from(document.querySelectorAll(sel)).filter(usable);
+              if (matched.length > 0) {
+                matched.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+                const el = matched[0];
+                return JSON.stringify({ draft: ((el.value || el.innerText || '') + '').trim().length > 0 });
+              }
+            } catch (_) {}
+          }
+          return JSON.stringify({ draft: false });
+        } catch (_) { return JSON.stringify({ draft: false }); } })();
+    """.trimIndent()
+}
