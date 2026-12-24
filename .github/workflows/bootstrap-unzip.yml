@@ -12,19 +12,17 @@ jobs:
         run: |
           set -eux
           unzip -q -o muse-switcher-ios-zh-src.zip -d /tmp/src
-          cp -a /tmp/src/. .
           mkdir -p .github/workflows-backup
-          for f in .github/workflows/*.yml; do
+          for f in /tmp/src/.github/workflows/*.yml; do
             b=$(basename "$f")
-            if [ "$b" != "bootstrap-unzip.yml" ]; then
-              cp "$f" ".github/workflows-backup/$b.txt"
-              rm "$f"
-            fi
+            cp "$f" ".github/workflows-backup/$b.txt"
           done
+          rm -rf /tmp/src/.github/workflows
+          cp -a /tmp/src/. .
           rm -f muse-switcher-ios-zh-src.zip
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git status --short
-          git commit -m "Upload muse-switcher zh source"
+          git commit -m "Update fixed muse-switcher zh source"
           git push origin HEAD:main
