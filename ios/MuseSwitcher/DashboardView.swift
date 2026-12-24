@@ -186,46 +186,42 @@ struct AccountsDeckView: View {
     /// Details / the card itself still work (the drag needs 16pt
     /// of mostly-vertical travel before it counts).
     private var deck: some View {
-        let count = accounts.count
-        let index = carouselID.flatMap { id in accounts.firstIndex { $0.id == id } } ?? 0
-        let front = accounts[min(index, max(0, count - 1))]
-        let next = accounts[(index + 1) % count]
-        let next2 = accounts[(index + 2) % count]
-        let prev = accounts[(index - 1 + count) % count]
+        let count: Int = accounts.count
+        let index: Int = carouselID.flatMap { id in accounts.firstIndex { $0.id == id } } ?? 0
+        let front: MuseAccount = accounts[min(index, max(0, count - 1))]
+        let next: MuseAccount = accounts[(index + 1) % count]
+        let next2: MuseAccount = accounts[(index + 2) % count]
+        let prev: MuseAccount = accounts[(index - 1 + count) % count]
         // 0 at rest, 1 once the finger has travelled most of a
         // card. Behind cards interpolate on this, so the stack
         // morphs continuously instead of jumping on release.
-        let progress = min(1, abs(dragOffset) / max(1, Self.cardHeight * 0.6))
-        let up = dragOffset < 0
+        // All values are precomputed with explicit types and each
+        // layer is built by its own function: inlining four
+        // bigCard layers with ternary arithmetic in one ZStack
+        // expression made the type checker time out
+        // ("expression too complex") in Release builds.
+        let progress: CGFloat = min(1, abs(dragOffset) / max(1, Self.cardHeight * 0.6))
+        let up: Bool = dragOffset < 0
+        let next2Scale: CGFloat = up ? 0.92 + 0.04 * progress : 0.92 - 0.02 * progress
+        let next2OffsetY: CGFloat = up ? -20 + 10 * progress : -20 - 6 * progress
+        let next2Opacity: Double = up ? 1 : 1 - 0.4 * Double(progress)
+        let nextScale: CGFloat = up ? 0.96 + 0.04 * progress : 0.96 - 0.04 * progress
+        let nextOffsetY: CGFloat = up ? -10 + 10 * progress : -10 - 10 * progress
+        let frontScale: CGFloat = up ? 1 : 1 - 0.04 * progress
+        let frontOffsetY: CGFloat = up ? dragOffset : -10 * progress
+        let prevOffsetY: CGFloat = dragOffset - Self.cardHeight - 24
         return ZStack(alignment: .bottom) {
             if count > 2 {
-                bigCard(next2)
-                    .frame(height: Self.cardHeight)
-                    .scaleEffect(up ? 0.92 + 0.04 * progress : 0.92 - 0.02 * progress)
-                    .offset(y: up ? -20 + 10 * progress : -20 - 6 * progress)
-                    .opacity(up ? 1 : 1 - 0.4 * progress)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+                deckBackCard(next2, scale: next2Scale, offsetY: next2OffsetY, opacity: next2Opacity)
             }
             if count > 1 {
-                bigCard(next)
-                    .frame(height: Self.cardHeight)
-                    .scaleEffect(up ? 0.96 + 0.04 * progress : 0.96 - 0.04 * progress)
-                    .offset(y: up ? -10 + 10 * progress : -10 - 10 * progress)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+                deckBackCard(next, scale: nextScale, offsetY: nextOffsetY, opacity: 1)
             }
-            bigCard(front, interactive: true)
-                .scaleEffect(up ? 1 : 1 - 0.04 * progress)
-                .offset(y: up ? dragOffset : -10 * progress)
+            deckFrontCard(front, scale: frontScale, offsetY: frontOffsetY)
             if count > 1, dragOffset > 0 {
                 // Previous card slides in from the top, following
                 // the finger 1:1, covering the front card.
-                bigCard(prev)
-                    .frame(height: Self.cardHeight)
-                    .offset(y: dragOffset - Self.cardHeight - 24)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+                deckBackCard(prev, scale: 1, offsetY: prevOffsetY, opacity: 1)
             }
         }
         .frame(height: Self.cardHeight + 24, alignment: .bottom)
@@ -235,32 +231,57 @@ struct AccountsDeckView: View {
         // the drag before the page ScrollView can start scrolling,
         // so the page never moves under the card. Taps (no travel)
         // still reach Open / Details / the card.
-        .highPriorityGesture(
-            DragGesture(minimumDistance: 6)
-                .onChanged { value in
-                    guard !settling, count > 1 else { return }
-                    if !scrollLocked { scrollLocked = true }
-                    dragOffset = value.translation.height
-                }
-                .onEnded { value in
-                    guard !settling, count > 1 else { return }
-                    let dy = value.translation.height
-                    let predicted = value.predictedEndTranslation.height
-                    if dy < -70 || predicted < -180 {
-                        settleDeck(step: 1)
-                    } else if dy > 70 || predicted > 180 {
-                        settleDeck(step: -1)
-                    } else {
-                        withAnimation(.easeOut(duration: 0.22),
-                                      completionCriteria: .logicallyComplete) {
-                            dragOffset = 0
-                        } completion: {
-                            scrollLocked = false
-                        }
+        .highPriorityGesture(deckDragGesture)
+        .accessibilityHint(L("Swipe up or down to change account"))
+    }
+
+    /// One non-interactive card behind (or sliding over) the
+    /// front card. Split out of `deck` so the ZStack expression
+    /// stays small enough for the type checker.
+    private func deckBackCard(_ account: MuseAccount, scale: CGFloat, offsetY: CGFloat, opacity: Double) -> some View {
+        bigCard(account)
+            .frame(height: Self.cardHeight)
+            .scaleEffect(scale)
+            .offset(y: offsetY)
+            .opacity(opacity)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    /// The interactive front card, split out of `deck` for the
+    /// same type-checker reason as `deckBackCard`.
+    private func deckFrontCard(_ account: MuseAccount, scale: CGFloat, offsetY: CGFloat) -> some View {
+        bigCard(account, interactive: true)
+            .scaleEffect(scale)
+            .offset(y: offsetY)
+    }
+
+    /// Deck swipe gesture, split out of `deck` so its closures
+    /// are type-checked separately from the ZStack expression.
+    private var deckDragGesture: some Gesture {
+        DragGesture(minimumDistance: 6)
+            .onChanged { value in
+                guard !settling, accounts.count > 1 else { return }
+                if !scrollLocked { scrollLocked = true }
+                dragOffset = value.translation.height
+            }
+            .onEnded { value in
+                guard !settling, accounts.count > 1 else { return }
+                let dy: CGFloat = value.translation.height
+                let predicted: CGFloat = value.predictedEndTranslation.height
+                if dy < -70 || predicted < -180 {
+                    settleDeck(step: 1)
+                } else if dy > 70 || predicted > 180 {
+                    settleDeck(step: -1)
+                } else {
+                    withAnimation(.easeOut(duration: 0.22),
+                                  completionCriteria: .logicallyComplete) {
+                        dragOffset = 0
+                    } completion: {
+                        scrollLocked = false
                     }
                 }
-        )
-        .accessibilityHint(L("Swipe up or down to change account"))
+            }
     }
 
     /// Animates the current drag to completion (front card exits
