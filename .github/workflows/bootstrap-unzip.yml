@@ -1,0 +1,19 @@
+name: Bootstrap unzip
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect and extract
+        run: |
+          set -eux
+          unzip -q -o muse-switcher-ios-zh-src.zip -d /tmp/src
+          echo '=== TREE ==='
+          find /tmp/src -maxdepth 4 -print | sort | head -n 300
+          echo '=== WORKFLOWS ==='
+          find /tmp/src -path '*/.github/workflows/*' -type f -print -exec sh -c 'echo ---FILE:$1---; cat "$1"' _ {} \;
+          echo '=== END ==='
